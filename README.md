@@ -42,7 +42,9 @@ python3 -m gb_muse.server --config bridge.json --database ./bridge.sqlite3
 
 ### 2. 配置 Grok Bot
 
-让 Bot 在收到 `gb_muse_request` 事件时按 Webhook 载荷的 `instructions` 执行。桥接器会在载荷中提供短期使用的唤醒凭据、Helper 下载地址所需的 `bridge_base` 和脚本 SHA-256。Bot 下载并校验 Helper 后，用它领取请求，再按 `request_id` 逐条回传结果。Webhook 附带的首条正文供参考，领取响应决定本次运行要处理的请求。
+把 [Grok Bot 提示词模板](examples/grok-bot-prompt.txt) 的全文复制到 Bot 的长期指令中。将上一步配置的入站 Webhook 用于唤醒该 Bot。
+
+Bot 收到 `gb_muse_request` 时按载荷中的 `instructions` 启动 Helper。桥接器在每次唤醒中提供 `bridge_base`、脚本 SHA-256 和本次唤醒凭据。Bot 校验脚本后，通过 Helper 领取委托并逐条回传结果。
 
 ### 3. 从 Muse 发出委托
 
