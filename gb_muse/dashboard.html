@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GB-Muse 桥接器面板</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #edf2f5; --surface: #fff; --ink: #1b2b38; --muted: #516372;
+    --line: #dbe4eb; --blue: #235485; --blue-bg: #e7effb;
+    --green: #146047; --green-bg: #e6f3ec; --amber: #805116; --amber-bg: #fff1da;
+    font: 15px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); background: var(--page); font-variant-numeric: tabular-nums; }
+  h1, h2, p, dl, dd, ul, ol { margin: 0; }
+  ul, ol { padding: 0; list-style: none; }
+  [hidden] { display: none !important; }
+  ::selection { background: #cbdef4; color: #173859; }
+  :focus-visible { outline: 2px solid #3474af; outline-offset: 2px; }
+  button, select { font: inherit; font-size: .86rem; color: var(--ink); background: var(--surface);
+    border: 1px solid #c7d5df; border-radius: 6px; min-height: 36px; padding: 5px 10px; }
+  button, summary { cursor: pointer; }
+  button:hover, select:hover { background: #edf4fa; }
+  button:active { background: #dde9f6; }
+  button:disabled { opacity: .65; cursor: wait; }
+  .top { background: var(--surface); border-bottom: 1px solid var(--line); }
+  .wrap { max-width: 1510px; padding-inline: 24px; margin-inline: auto; }
+  .top-row, .brand, .controls, .people, .person, .who, .line {
+    display: flex; align-items: center; gap: 10px;
+  }
+  .top-row, .people, .line { justify-content: space-between; }
+  .top-row { min-height: 66px; }
+  .brand h1 { font-size: 1.31rem; letter-spacing: -.025em; white-space: nowrap; }
+  .brand span { border-left: 1px solid var(--line); padding-left: 10px; white-space: nowrap; }
+  .muted { font-size: .83rem; color: var(--muted); }
+  .code { font: .82rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  main { padding-block: 17px 23px; }
+  .notice { margin-bottom: 10px; padding: 9px 12px; background: var(--amber-bg); color: var(--amber); border-radius: 6px; }
+  .workspace { display: grid; grid-template-columns: 215px minmax(0, 1fr) 285px;
+    height: calc(100dvh - 108px); min-height: 510px; border: 1px solid var(--line);
+    border-radius: 10px; overflow: hidden; background: var(--surface); }
+  .sessions, .room, .monitor { min-width: 0; min-height: 0; }
+  .sessions, .room { display: flex; flex-direction: column; }
+  .sessions { border-right: 1px solid var(--line); }
+  .monitor { border-left: 1px solid var(--line); overflow: auto; }
+  .head, .section { padding: 14px 16px; }
+  .head, .people { border-bottom: 1px solid var(--line); }
+  .head h2, .section h2 { font-size: .98rem; }
+  .session-list { padding: 6px; overflow: auto; }
+  .session { padding: 9px 10px; text-align: left; width: 100%; border-color: transparent; margin-bottom: 4px; }
+  .session strong, .session span { display: block; }
+  .session[aria-current="true"] { background: var(--blue-bg); border-color: #cddcf1; color: var(--blue); }
+  .mobile-select { display: none; }
+  .people { padding: 12px 17px; }
+  .person:last-child { text-align: right; }
+  .avatar { display: grid; place-items: center; width: 33px; height: 33px; flex: none;
+    border-radius: 8px; color: var(--blue); background: var(--blue-bg); font-weight: 700; }
+  .avatar.grok { color: var(--green); background: var(--green-bg); }
+  .chat { flex: 1; overflow: auto; background: #f4f6f8; padding: 15px 18px 21px; }
+  .thread { display: flex; flex-direction: column; gap: 15px; }
+  .earlier { display: block; margin: 0 auto 12px; }
+  .marker { text-align: center; }
+  .marker .tag { background: #e3e9ee; }
+  .empty { padding: 11px; color: var(--muted); font-size: .87rem; }
+  .message { display: flex; flex-direction: column; align-items: flex-start; }
+  .message.grok { align-items: flex-end; }
+  .who { margin-bottom: 4px; flex-wrap: wrap; gap: 3px 8px; }
+  .bubble { max-width: min(87%, 710px); min-width: 0; padding: 8px 12px; background: var(--blue-bg);
+    border: 1px solid #cfdef1; border-radius: 3px 11px 11px 11px; }
+  .grok .bubble { background: var(--green-bg); border-color: #cde2d7; border-radius: 11px 3px 11px 11px; }
+  .bubble .code { display: block; margin-bottom: 4px; }
+  .body-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .text-block summary { color: var(--blue); font-size: .83rem; }
+  .tag { display: inline-block; padding: 2px 6px; border-radius: 5px; white-space: nowrap; font-size: .78rem;
+    background: #eef2f5; color: #415966; }
+  .tag[data-tone="good"] { background: var(--green-bg); color: var(--green); }
+  .tag[data-tone="warn"] { background: var(--amber-bg); color: var(--amber); }
+  .dot::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px;
+    vertical-align: .1em; border-radius: 50%; background: currentColor; }
+  .section + .section { border-top: 1px solid var(--line); }
+  .line { flex-wrap: wrap; align-items: baseline; }
+  .line + p, .line + dl, .events { margin-top: 8px; }
+  .section dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 8px; font-size: .83rem; }
+  .section dt { color: var(--muted); }
+  .section dd { overflow-wrap: anywhere; }
+  .wait { padding-block: 9px; font-size: .86rem; border-bottom: 1px solid var(--line); }
+  .wait:last-child { padding-bottom: 0; border-bottom: 0; }
+  .wait .body-text { margin-block: 3px; }
+  .events li { display: flex; justify-content: space-between; gap: 5px; padding-block: 4px; font-size: .82rem; }
+  .events time { white-space: nowrap; }
+  @media (max-width: 1090px) {
+    .workspace { grid-template-columns: 171px minmax(0, 1fr) 235px; }
+    .wrap { padding-inline: 15px; }
+    .head, .section, .people, .chat { padding-inline: 12px; }
+  }
+  @media (max-width: 820px) {
+    .workspace { height: auto; grid-template-columns: 154px minmax(0, 1fr); }
+    .room, .sessions { height: max(465px, 64dvh); }
+    .monitor { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr));
+      border-top: 1px solid var(--line); border-left: 0; }
+    .section:nth-child(2) { border-top: 0; }
+    .section:nth-child(even) { border-left: 1px solid var(--line); }
+  }
+  @media (max-width: 560px) {
+    .workspace, .monitor { display: block; }
+    .sessions { height: auto; border-right: 0; }
+    .session-list { display: none; }
+    .mobile-select { display: block; max-width: 100%; margin-top: 6px; }
+    .section:nth-child(2) { border-top: 1px solid var(--line); }
+    .section:nth-child(even) { border-left: 0; }
+    .top-row, .controls { flex-wrap: wrap; padding-block: 4px; }
+    .wrap { padding-inline: 10px; }
+    .bubble { max-width: 93%; }
+  }
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap top-row">
+  <div class="brand"><h1>桥接器运行面板</h1><span class="muted">Grok–Muse Bridge</span></div>
+  <div class="controls">
+    <span class="muted" id="updated" role="status">等待采集</span>
+    <button id="auto" type="button" aria-pressed="true">自动刷新 · 5 秒</button>
+    <button id="refresh" type="button">立即刷新</button>
+  </div>
+</div></header>
+<main class="wrap">
+  <p class="notice" id="notice" role="status" hidden></p>
+  <noscript><p class="notice">请启用 JavaScript 以查看桥接数据。</p></noscript>
+  <div class="workspace">
+    <nav class="sessions" aria-labelledby="runs-title">
+      <div class="head">
+        <div class="line"><h2 id="runs-title">Webhook 会话</h2><span class="muted" id="run-count"></span></div>
+        <select class="mobile-select" id="run-select" aria-labelledby="runs-title"></select>
+      </div>
+      <ul class="session-list" id="runs"><li class="empty">正在读取账本…</li></ul>
+    </nav>
+    <section class="room" aria-label="Muse 和 Grok Bot 的对话">
+      <div class="people">
+        <div class="person"><span class="avatar" aria-hidden="true">M</span><div><strong>Muse</strong><p class="muted">发出委托</p></div></div>
+        <div class="person"><div><strong>Grok Bot</strong><p class="muted" id="room-helper">等待采集</p></div><span class="avatar grok" aria-hidden="true">G</span></div>
+      </div>
+      <div class="chat" id="chat" role="region" aria-label="桥接消息" tabindex="0">
+        <button class="earlier" id="earlier" type="button" hidden>载入更早的消息</button>
+        <ol class="thread" id="thread"><li class="empty">正在读取消息…</li></ol>
+      </div>
+    </section>
+    <aside class="monitor" aria-label="实时监控">
+      <section class="section" aria-labelledby="wait-title">
+        <div class="line"><h2 id="wait-title">Muse 信使</h2><span class="tag" id="wait-count">等待采集</span></div>
+        <p class="muted" id="wait-note"></p>
+        <ul id="waits"></ul>
+      </section>
+      <section class="section" aria-labelledby="helper-title">
+        <div class="line"><h2 id="helper-title">Grok Helper</h2><span class="tag dot" id="helper-state">等待采集</span></div>
+        <dl id="helper-meta"></dl>
+      </section>
+      <section class="section" aria-labelledby="service-title">
+        <div class="line"><h2 id="service-title">桥接服务</h2><span class="tag dot" id="service-state">等待采集</span></div>
+        <dl id="service-meta"></dl>
+      </section>
+      <section class="section"><details><summary>最近服务事件</summary><ul class="events" id="events"></ul></details></section>
+    </aside>
+  </div>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const stamp = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit',
+    hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'});
+  const time = t => t == null ? '暂无' : stamp.format(new Date(t * 1000));
+  const short = id => id.slice(0, 12);
+  const phases = {queued:'等待唤醒', sending:'正在唤醒', unknown:'唤醒回执未知', accepted:'Webhook 已受理',
+    active:'Helper 已登记', closing:'已停止领取新委托', released:'已释放', rejected:'唤醒失败'};
+  const states = {queued:'待领取', claimed:'待回填', saved:'待确认交付', delivered:'已交付', ended:'结束无结果'};
+  const endings = {idle_no_reply:'讨论空闲，已结束等待', work_unknown:'Grok 工作状态未知', work_ended_no_reply:'结束时无回复',
+    delivery_expired:'投递等待到期', delivery_unknown:'投递状态未知', webhook_rejected:'Webhook 拒绝',
+    wake_not_sent:'唤醒连接失败', delivery_due:'领取等待窗口已到期', reply_due:'已到回复状态核对时间'};
+  const kinds = {answer:'答复', question:'反问', receipt:'回执'};
+  const actions = {pending:'等待领取', ready:'领取委托', closed:'停止取件', answer:'回填消息'};
+  const eventNames = {submit:'Muse 提交委托', helper_pull:'Grok 领取委托', answer:'Grok 保存回复',
+    ack:'Muse 确认交付', bridge_ready:'桥接服务启动', wake_accepted:'Webhook 已受理',
+    wake_queued:'唤醒等待重试', wake_rejected:'唤醒失败', wake_unknown:'唤醒回执未知', status_unavailable:'状态查询失败',
+    wake_worker_storage_error:'唤醒任务存储异常', bridge_storage_error:'接口存储异常'};
+
+  const step = 60;
+  let wake = '', limit = step, auto = true, older = false;
+  let timer, pending, displayedWake, runKey, threadKey, waitKey;
+
+  function el(tag, text = '', classes = '') {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = classes;
+    return node;
+  }
+  function status(id, text, tone = '') {
+    $(id).textContent = text;
+    $(id).dataset.tone = tone;
+  }
+  function rows(id, pairs) {
+    $(id).replaceChildren(...pairs.flatMap(([label, value]) => [el('dt', label), el('dd', value)]));
+  }
+  function textBlock(text) {
+    if (text.length <= 650) return el('p', text, 'body-text');
+    const wrapper = el('div', '', 'text-block');
+    const preview = el('p', text.slice(0, 300) + '…', 'body-text');
+    const details = el('details');
+    details.append(el('summary', '展开全文'), el('p', text, 'body-text'));
+    details.addEventListener('toggle', () => { preview.hidden = details.open; });
+    wrapper.append(preview, details);
+    return wrapper;
+  }
+  function pick(id) {
+    if (id === wake) return;
+    wake = id;
+    limit = step;
+    older = false;
+    refresh();
+  }
+  function showRuns(runs) {
+    const key = JSON.stringify([runs, wake]);
+    if (key === runKey) return;
+    runKey = key;
+    $('run-count').textContent = runs.length + ' 个会话';
+    const list = runs.map(run => {
+      const item = el('li');
+      const button = el('button', '', 'session');
+      button.type = 'button';
+      button.title = run.id;
+      button.setAttribute('aria-current', String(run.id === wake));
+      button.append(el('strong', time(run.created)), el('span', short(run.id), 'code'),
+        el('span', run.requests + ' 条委托 · ' + run.replies + ' 条回复', 'muted'));
+      if (run.phase === 'queued') button.append(el('span', phases.queued, 'muted'));
+      button.addEventListener('click', () => pick(run.id));
+      item.append(button);
+      return item;
+    });
+    $('runs').replaceChildren(...(list.length ? list : [el('li', '暂无 Webhook 会话。', 'empty')]));
+    $('run-select').replaceChildren(...runs.map(run => {
+      const item = el('option', time(run.created) + ' · ' + short(run.id));
+      item.value = run.id;
+      return item;
+    }));
+    if (wake) $('run-select').value = wake;
+  }
+  function showThread(ledger) {
+    const run = ledger.selected;
+    const messages = ledger.messages;
+    const key = JSON.stringify([run?.id, run?.phase, messages]);
+    if (key === threadKey) return;
+    threadKey = key;
+    const chat = $('chat');
+    const oldTop = chat.scrollTop;
+    const oldHeight = chat.scrollHeight;
+    const nearBottom = oldHeight - chat.clientHeight - oldTop < 90;
+    const expanded = new Set(Array.from($('thread').querySelectorAll('.message:has(details[open])'), item => item.id));
+    const items = messages.map(record => {
+      const grok = record.side === 'grok';
+      const item = el('li', '', 'message ' + record.side);
+      item.id = record.side + '-' + record.id;
+      const head = el('div', '', 'who muted');
+      const detail = grok ? [kinds[record.kind], record.delivered ? '已交付' : '待确认交付'] :
+        [states[record.state], endings[record.wait_end ?? record.wait_window]];
+      head.append(el('strong', grok ? 'Grok Bot' : 'Muse'), el('time', time(record.at)),
+        el('span', detail.filter(Boolean).join(' · ')));
+      const bubble = el('div', '', 'bubble');
+      bubble.append(el('span', (record.reply_to ? '回复委托 ' : '委托 ') + short(record.reply_to ?? record.id), 'muted code'),
+        textBlock(record.text));
+      const details = bubble.querySelector('details');
+      if (details && expanded.has(item.id)) details.open = true;
+      item.append(head, bubble);
+      return item;
+    });
+    const marker = el('li', '', 'marker');
+    if (run) marker.append(el('span', 'Webhook · ' + short(run.id) + ' · ' + (phases[run.phase] ?? run.phase), 'tag code'));
+    $('earlier').hidden = !(run && messages.length < run.requests + run.replies);
+    $('thread').replaceChildren(marker, ...(items.length ? items : [el('li', '暂无桥接消息。', 'empty')]));
+    if (run?.id !== displayedWake) chat.scrollTop = chat.scrollHeight;
+    else if (older) chat.scrollTop = oldTop + chat.scrollHeight - oldHeight;
+    else chat.scrollTop = nearBottom ? chat.scrollHeight : oldTop;
+    displayedWake = run?.id;
+  }
+  function showWaiting(ledger) {
+    const waits = ledger?.waiting ?? [];
+    const legacy = waits.some(item => !item.identified);
+    status('wait-count', ledger?.monitoring ? (legacy ? '约 ' : '') + waits.length + ' 个等待' : '未取得',
+      !ledger?.monitoring || waits.length ? 'warn' : '');
+    $('wait-note').textContent = !ledger?.monitoring ? '等待监控缺少当前服务的观测数据。' :
+      legacy ? '旧版脚本按委托估算，同一委托的并行重试可能合并。' :
+      (waits.length ? '异常断线后约 30 秒过期。' : '桥接器当前未观测到等待。');
+    const key = JSON.stringify(waits.map(item => [item.id, item.since, item.body, item.identified]));
+    if (key === waitKey) return;
+    waitKey = key;
+    $('waits').replaceChildren(...waits.map(item => {
+      const row = el('li', '', 'wait');
+      row.append(el('p', '委托 ' + short(item.id) + ' · ' + time(item.since), 'muted code'), textBlock(item.body));
+      return row;
+    }));
+  }
+  function showHelper(remote) {
+    const ledger = remote?.ledger;
+    const runtime = remote?.helpers;
+    const runs = ledger?.runs ?? [];
+    const active = runs.find(run => ['active','accepted','sending','unknown'].includes(run.phase)) ??
+      runs.find(run => run.phase === 'queued') ?? runs[0];
+    const signal = active && runtime?.[active.id];
+    const age = signal ? remote.at - signal.seen : Infinity;
+    const fresh = age >= 0 && age < remote?.helper_window;
+    let label = '未取得';
+    if (active && ['closing','released','rejected'].includes(active.phase)) label = '已停止取件';
+    else if (active?.phase === 'queued') label = '等待唤醒';
+    else if (runtime && active && active.phase !== 'active') label = '等待 Helper 登记';
+    else if (runtime && active) label = fresh ? (signal.action === 'closed' ? '已停止取件' : '在线') :
+      (signal ? '心跳超时' : '未观测到心跳');
+    status('helper-state', label, label === '在线' ? 'good' : 'warn');
+    const selected = ledger?.selected;
+    const old = selected && runtime?.[selected.id];
+    $('room-helper').textContent = selected?.id === active?.id ? label :
+      (old ? '上次活动 ' + time(old.seen) : phases[selected?.phase] ?? '暂无会话');
+    rows('helper-meta', active ? [
+      ['唤醒 ID', active.id], ['平台运行 ID', active.platform_id ?? '暂无'],
+      ['账本状态', phases[active.phase] ?? active.phase], ['最后通信', time(signal?.seen)],
+      ['最近动作', actions[signal?.action] ?? '暂无'], ['累计回填', String(active.replies)], ['上次回填', time(active.last_reply)]
+    ] : []);
+  }
+  function showService(remote, health) {
+    const service = remote?.service;
+    status('service-state', service?.state === 'active' ? '运行中' : service?.state ?? '未取得',
+      service?.state === 'active' ? 'good' : 'warn');
+    const uptime = service?.uptime;
+    rows('service-meta', [
+      ...(health ? [['桥接入口', health.state === 'ready' ? '正常 · ' + health.ms + ' ms' : '检查异常']] : []),
+      ['PID', String(service?.pid ?? '暂无')],
+      ['运行时长', uptime == null ? '暂无' : Math.floor(uptime / 3600) + ' 小时 ' + Math.floor(uptime / 60) % 60 + ' 分钟'],
+      ['内存', service?.memory == null ? '暂无' : (service.memory / 1048576).toFixed(1) + ' MiB'],
+      ['自动重启', service?.restarts == null ? '暂无' : service.restarts + ' 次']
+    ]);
+    const events = (remote?.events ?? []).map(event => {
+      const item = el('li');
+      item.append(el('span', eventNames[event.kind] ?? event.kind), el('time', time(event.at), 'muted'));
+      return item;
+    });
+    const emptyEvents = Array.isArray(remote?.events) && !remote.errors?.events ? '暂无服务事件。' : '未能读取服务日志。';
+    $('events').replaceChildren(...(events.length ? events : [el('li', emptyEvents, 'muted')]));
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (auto && !document.hidden && !pending) timer = setTimeout(refresh, 5000);
+  }
+  function notice(text) {
+    $('notice').textContent = text;
+    $('notice').hidden = !text;
+  }
+  async function refresh() {
+    clearTimeout(timer);
+    pending?.abort();
+    const read = new AbortController();
+    pending = read;
+    $('refresh').disabled = $('earlier').disabled = true;
+    try {
+      const params = new URLSearchParams({limit: String(limit)});
+      if (wake) params.set('wake', wake);
+      const response = await fetch('/api/status?' + params, {cache:'no-store', headers:{'X-GB-Muse':'1'},
+        signal:AbortSignal.any([read.signal, AbortSignal.timeout(21000)])});
+      if (!response.ok) throw new Error('status unavailable');
+      const {remote, health, checked_at: checkedAt} = await response.json();
+      if (pending !== read) return;
+      const ledger = remote?.ledger;
+      notice(!remote ? 'SSH 采集失败，页面保留上次取得的历史消息。' :
+        (!ledger ? '本次未能读取账本，页面保留上次取得的历史消息。' : ''));
+      showWaiting(ledger);
+      showHelper(remote);
+      showService(remote, health);
+      if (ledger) {
+        wake = ledger.selected?.id ?? '';
+        showRuns(ledger.runs);
+        showThread(ledger);
+      }
+      $('updated').textContent = '检查于 ' + time(checkedAt) + '（北京）';
+    } catch {
+      if (pending === read) {
+        notice('本次采集失败，页面保留上次取得的历史消息。');
+        showWaiting(null);
+        showHelper(null);
+        showService(null, null);
+      }
+    } finally {
+      if (pending === read) {
+        pending = null;
+        older = false;
+        $('refresh').disabled = $('earlier').disabled = false;
+        schedule();
+      }
+    }
+  }
+  $('run-select').addEventListener('change', event => pick(event.target.value));
+  $('earlier').addEventListener('click', () => { limit += step; older = true; refresh(); });
+  $('refresh').addEventListener('click', refresh);
+  $('auto').addEventListener('click', () => {
+    auto = !auto;
+    $('auto').setAttribute('aria-pressed', String(auto));
+    $('auto').textContent = auto ? '自动刷新 · 5 秒' : '自动刷新已暂停';
+    if (auto) refresh();
+    else schedule();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (auto && !document.hidden) refresh();
+    else schedule();
+  });
+  refresh();
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+
+# Deployment configuration and runtime data
+.env
+.env.*
+bridge.json
+muse.json
+grok.json
+*.sqlite*
+*.db
+*.db-*
+*.pem
+*.key
+
+# Private project notes and live deployment evidence
+/Muse-GrokBot-*.md
+/Muse-GrokBot-*.html
+/docs/design-review.md
+/实验记录/

@@ -1,0 +1,8 @@
+{
+  "public_base": "https://bridge.example.org",
+  "webhook_url": "https://grok-webhook.example.org/incoming",
+  "webhook_key": "REPLACE_WITH_GROK_WEBHOOK_KEY",
+  "chat": "my-muse-chat",
+  "bot": "my-grok-bot",
+  "muse_token_sha256": "REPLACE_WITH_SHA256_OF_MUSE_TOKEN"
+}

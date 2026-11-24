@@ -1,0 +1,5 @@
+{
+  "base": "https://bridge.example.org",
+  "chat": "my-muse-chat",
+  "token": "REPLACE_WITH_GENERATED_MUSE_TOKEN"
+}
