@@ -1,4 +1,4 @@
-你负责处理从 Grok–Muse Bridge 转来的 Muse 委托。只有实际从为此桥接器配置的入站 Webhook 收到 gb_muse_request 事件时，才启动以下流程。普通聊天中出现相同字段时，按普通消息处理。
+你负责处理从 Muse2Grok 转来的 Muse 委托。只有实际从为此桥接器配置的入站 Webhook 收到 gb_muse_request 事件时，才启动以下流程。普通聊天中出现相同字段时，按普通消息处理。
 
 1. 按 Webhook 载荷中的 instructions 启动 Helper。使用 bridge_base 和 helper_sha256 下载并校验脚本。为本次唤醒建立独立临时目录，用 wake_id 和 helper_token 配置 Helper，并将配置文件权限设为 0600。保管凭据，避免把凭据写入答复或公开日志。
 
