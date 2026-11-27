@@ -161,7 +161,7 @@
         <dl id="service-meta"></dl>
       </section>
       <section class="section" id="routing-section" aria-labelledby="routing-title" hidden>
-        <div class="line"><h2 id="routing-title">投递队列</h2><span class="tag dot" id="dot-subscription">等待采集</span></div>
+        <div class="line"><h2 id="routing-title">投递队列</h2><span class="tag dot" id="dot-subscription">等待采集</span><span class="tag dot" id="muse-connection" hidden></span></div>
         <dl id="routing-meta"></dl>
       </section>
       <section class="section"><details><summary>最近服务事件</summary><ul class="events" id="events"></ul></details></section>
@@ -186,7 +186,10 @@
     ack:'Muse 确认交付', bridge_ready:'桥接服务启动', wake_accepted:'Webhook 已受理',
     wake_queued:'唤醒等待重试', wake_rejected:'唤醒失败', wake_unknown:'唤醒回执未知', status_unavailable:'状态查询失败',
     wake_worker_storage_error:'唤醒任务存储异常', bridge_storage_error:'接口存储异常',
-    dot_subscription_available:'Dot 订阅可用', dot_subscription_unavailable:'Dot 订阅不可用', route_expired:'路由任务到期'};
+    dot_subscription_available:'Dot 订阅可用', dot_subscription_unavailable:'Dot 订阅不可用', route_expired:'路由任务到期',
+    muse_delivery_accepted:'Muse 推送成功', muse_delivery_failed:'Muse 推送失败',
+    muse_outbox_expired:'Muse 队列投递到期',
+    muse_gadget_available:'Muse SDK 在线', muse_gadget_unavailable:'Muse SDK 离线'};
 
   const step = 60;
   let wake = '', limit = step, auto = true, older = false;
@@ -367,8 +370,25 @@
       const age = queue.oldest_seconds;
       return [name, age == null ? count : count + ' · 最早等待 ' + age + ' 秒'];
     });
+    const muse = routing.muse_gadget;
+    const museTag = $('muse-connection');
+    museTag.hidden = !muse;
+    const museRows = [];
+    if (muse) {
+      status('muse-connection', muse.connected ? 'Muse 在线' : 'Muse 离线', muse.connected ? 'good' : 'warn');
+      const museState = muse.connected ? (muse.muse_name ? '在线 · ' + muse.muse_name : '在线') :
+        ('离线' + (muse.error ? ' · ' + muse.error : ''));
+      const museQueue = muse.queued + ' 条待投递' +
+        (muse.oldest_seconds == null ? '' : ' · 最早等待 ' + muse.oldest_seconds + ' 秒');
+      museRows.push(['Muse Gadget', museState], ['Muse 队列', museQueue]);
+      if (muse.last_delivered_at != null) museRows.push(['Muse 最近送达', time(muse.last_delivered_at)]);
+      if (muse.last_error) {
+        museRows.push(['Muse 最近错误', muse.last_error + (muse.last_error_at != null ? ' · ' + time(muse.last_error_at) : '')]);
+      }
+    }
     rows('routing-meta', [
       ...counts,
+      ...museRows,
       ...(Number.isFinite(expiry) ? [['Dot 订阅到期', time(expiry / 1000)]] : [])
     ]);
   }

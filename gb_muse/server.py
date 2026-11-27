@@ -98,7 +98,7 @@ def validate(body, required, optional):
 
 
 class Bridge:
-    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None):
+    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None, muse=None):
         self.cfg = cfg
         self.db = ledger
         self.status = status
@@ -108,6 +108,7 @@ class Bridge:
         self.presence = None
         self.router = router
         self.dot = dot
+        self.muse = muse
         self.routed_waiters = threading.BoundedSemaphore(12)
 
     def notify(self):
@@ -263,6 +264,11 @@ class Bridge:
     def routed_result(self, source, request_id, wait_seconds):
         return self.router.result(source, request_id, wait_seconds)
 
+    def muse_health(self):
+        if self.muse is None:
+            return {"enabled": False}
+        return self.muse.health()
+
     def route_worker(self, target):
         warned = None
         next_check = 0
@@ -280,10 +286,23 @@ class Bridge:
                                 LOG.warning("dot_subscription_unavailable")
                             warned = online
                         next_check = now + 5
+                elif target == "muse":
+                    self.muse.dispatch()
+                    if now >= next_check:
+                        online = bool(self.muse.probe_status(force=True).get("connected"))
+                        if online != warned:
+                            if online:
+                                LOG.info("muse_gadget_available")
+                            else:
+                                LOG.warning("muse_gadget_unavailable")
+                            warned = online
+                        next_check = now + 5
                 else:
                     self.router.dispatch_grok()
                     if now >= next_check:
                         self.router.maintenance()
+                        if self.muse:
+                            self.router.sync_grok_muse_replies()
                         next_check = now + 5
             except sqlite3.Error:
                 LOG.exception("route_storage_error target=%s", target)
@@ -321,12 +340,20 @@ class Bridge:
                          ",".join(message["request_id"] for message in result["messages"]))
             return result
         if action == "submit":
+            if self.muse is not None:
+                # Enforce strict mutual exclusion between SDK async-push mode and legacy v1 sync-poll submit.
+                raise Rejected("muse_gadget_mode_active", 409)
             result = self.db.submit(body["request_id"], body["text"], body.get("reply_to"), body.get("wait_id"))
         elif action == "answer":
             result = self.db.answer(wake, token, owner, body["result_id"], body["request_id"],
                                     body["kind"], body["text"], body.get("reuses"))
             if self.presence:
                 self.presence.helper(wake, "answer")
+            if self.router and self.muse:
+                try:
+                    self.router.sync_grok_muse_replies(grok_id=body["request_id"])
+                except sqlite3.Error:
+                    LOG.exception("muse_reply_sync_storage_error")
         else:
             result = self.db.acknowledge(body["request_id"], body["result_id"])
         LOG.info("%s request=%s duplicate=%s", action, body["request_id"], result.get("duplicate", False))
@@ -367,7 +394,8 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 try:
                     source = self.routed_identity()
                     if self.path == "/v2/health":
-                        value = {"state": "ready", "queues": bridge.router.health(), "dot": bridge.dot.health()}
+                        value = {"state": "ready", "queues": bridge.router.health(),
+                                 "dot": bridge.dot.health(), "muse_gadget": bridge.muse_health()}
                     else:
                         match = ROUTED_RESULT.fullmatch(self.path)
                         if not match:
@@ -532,6 +560,25 @@ def load(path):
     session = cfg.get("muse_session_id")
     if session is not None and (not isinstance(session, str) or not session.strip()):
         raise ValueError("invalid_muse_session_id")
+    muse_gadget = cfg.get("muse_gadget")
+    if muse_gadget is not None:
+        from .muse_adapter import valid_session_id
+
+        if not isinstance(muse_gadget, dict) or not muse_gadget.keys() <= {"enabled", "session_id", "socket"}:
+            raise ValueError("invalid_muse_gadget")
+        enabled = muse_gadget.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("invalid_muse_gadget_enabled")
+        gadget_session = muse_gadget.get("session_id")
+        if enabled and not valid_session_id(gadget_session):
+            raise ValueError("invalid_muse_gadget_session_id")
+        if gadget_session is not None and not valid_session_id(gadget_session):
+            raise ValueError("invalid_muse_gadget_session_id")
+        gadget_socket = muse_gadget.get("socket")
+        if gadget_socket is not None and (not isinstance(gadget_socket, str) or not gadget_socket.strip()):
+            raise ValueError("invalid_muse_gadget_socket")
+        if enabled and "dot_mcp_key" not in cfg:
+            raise ValueError("muse_gadget_requires_routing")
     return cfg
 
 
@@ -562,12 +609,30 @@ def main():
             from .dot_events import resolve_openai_callback, signed_post
 
             dot_key = cfg["dot_mcp_key"]
+            muse_cfg = cfg.get("muse_gadget") or {}
+            muse_enabled = muse_cfg.get("enabled") is True
+            muse_socket = None
+            if muse_enabled:
+                from .muse_adapter import DEFAULT_SOCKET, MuseAdapter
+
+                raw_socket = muse_cfg.get("socket")
+                muse_socket = Path(raw_socket.strip()) if isinstance(raw_socket, str) else DEFAULT_SOCKET
             binding = (cfg["chat"], cfg["bot"], hashlib.sha256(dot_key.encode("ascii")).hexdigest())
-            bridge.router = Router(str(args.database) + ".routes", db, bridge.notify, binding=binding,
-                                   grok_view=bridge.view, wait_slots=bridge.routed_waiters)
+            bridge.router = Router(
+                str(args.database) + ".routes", db, bridge.notify, binding=binding,
+                grok_view=bridge.view, wait_slots=bridge.routed_waiters,
+                muse_enabled=muse_enabled,
+                muse_session_id=muse_cfg.get("session_id") if muse_enabled else None,
+                muse_socket=muse_socket,
+            )
             deliver = (partial(signed_post, resolve=resolve_openai_callback)
                        if cfg.get("dot_callback_dns") == "cloudflare" else signed_post)
             bridge.dot = DotAdapter(bridge.router, str(args.database) + ".dot", dot_key, deliver=deliver)
+            if muse_enabled:
+                bridge.muse = MuseAdapter(
+                    bridge.router, muse_cfg["session_id"],
+                    socket_path=muse_socket,
+                )
         with make_server(bridge, args.port, args.listen, args.proxy_peer) as server:
             bridge.presence = Presence(db.path)
             def stop(signum, frame):
@@ -578,8 +643,9 @@ def main():
                 signal.signal(signum, stop)
             workers = [threading.Thread(target=bridge.worker, daemon=True)]
             if bridge.router:
+                targets = ["dot", "grok"] + (["muse"] if bridge.muse else [])
                 workers.extend(threading.Thread(target=bridge.route_worker, args=(target,), daemon=True)
-                               for target in ("dot", "grok"))
+                               for target in targets)
             for worker in workers:
                 worker.start()
             LOG.info("bridge_ready port=%s", server.server_port)

@@ -24,7 +24,7 @@ MAX_BODY = 256 * 1024
 PENDING = {"queued", "waiting"}
 ROUTED_SUBMIT = "routed_submit"
 ROUTED_PENDING = {"queued", "delivered"}
-ROUTED_TERMINAL = {"answered", "delivery_failed", "expired"}
+ROUTED_TERMINAL = {"answered", "reply_saved", "delivery_failed", "expired"}
 ROUTED_TIMEOUT = 300
 ROUTED_POLL_SECONDS = 8
 MESSAGES = {
@@ -262,7 +262,7 @@ def perform_routed(role, command, args, cfg, journal, base):
     target = json.dumps([role, base, peer], ensure_ascii=False)
     if command == "ask":
         destination = args.to
-        if destination not in ({"grok", "dot"} if role == "muse" else {"dot"}):
+        if destination not in ({"grok", "dot"} if role == "muse" else {"dot", "muse"}):
             raise ValueError("invalid_routed_destination")
         payload = {"request_id": secrets.token_hex(16), "to": destination,
                    "text": args.text if args.text is not None else sys.stdin.read()}
@@ -285,7 +285,8 @@ def perform_routed(role, command, args, cfg, journal, base):
         state = result.get("state")
         if (result.get("request_id") != request_id or not isinstance(state, str)
                 or state not in ROUTED_PENDING | ROUTED_TERMINAL
-                or (state == "answered" and not isinstance(result.get("reply"), str))):
+                or (state == "answered" and result.get("delivery") != "muse_gadget"
+                    and not isinstance(result.get("reply"), str))):
             raise APIError("invalid_routed_response")
         return result
 
@@ -301,14 +302,21 @@ def perform_routed(role, command, args, cfg, journal, base):
         else:
             result = call(request_url, payload)
             accepted = True
-            while result["state"] in ROUTED_PENDING:
-                result = lookup()
-                if result["state"] in ROUTED_PENDING:
-                    time.sleep(min(0.1, remaining(deadline)))
+            # In Muse Gadget SDK mode, Muse submits and exits on intake; replies push via SDK.
+            if not (role == "muse" and result.get("delivery") == "muse_gadget"):
+                while result["state"] in ROUTED_PENDING:
+                    result = lookup()
+                    if result["state"] in ROUTED_PENDING:
+                        time.sleep(min(0.1, remaining(deadline)))
+        async_pending = (
+            role == "muse"
+            and result.get("delivery") == "muse_gadget"
+            and result["state"] in ROUTED_PENDING
+        )
         emit(result)
-        if result["state"] in ROUTED_TERMINAL:
+        if async_pending or result["state"] in ROUTED_TERMINAL:
             journal.done(operation)
-        return 0 if result["state"] == "answered" else 1
+        return 0 if async_pending or result["state"] in ("answered", "reply_saved") else 1
     except WaitExpired:
         emit({"state": "wait_timeout", "operation": operation, "request_id": request_id,
               "intake": "accepted" if accepted else "unknown",
@@ -409,10 +417,14 @@ def perform(role, command, args, cfg, journal):
         return 0 if empty_poll or result["state"] in ("result", "saved", "ready", "closed", "acknowledged") else 1
     except APIError as exc:
         rejected = exc.bridge_response and 400 <= exc.status < 500 and exc.status != 408
+        mode_active = rejected and exc.code == "muse_gadget_mode_active"
         emit({"state": "request_rejected" if rejected else "bridge_unavailable",
               "error": exc.code, "operation": operation, "request_id": payload.get("request_id"),
               "intake": ("accepted" if accepted else "rejected" if rejected else "unknown") if route == "submit" else None,
-              "message": "同一次交接请使用原操作编号 retry。"})
+              "message": ("当前服务端已开启 Muse Gadget SDK 模式，请改用 --to grok 或 --to dot 提交。"
+                          if mode_active else "同一次交接请使用原操作编号 retry。")})
+        if mode_active:
+            journal.done(operation)
         return 1
     finally:
         if wait:
@@ -442,7 +454,7 @@ def main():
     ask = sub.add_parser("ask")
     ask.add_argument("--text")
     ask.add_argument("--reply-to")
-    ask.add_argument("--to", choices=("dot", "grok"))
+    ask.add_argument("--to", choices=("dot", "grok", "muse"))
     ask.add_argument("--timeout", type=positive_seconds, help="local wait limit for a routed request in seconds")
     wait = sub.add_parser("wait")
     wait.add_argument("--limit", type=int, default=4)
@@ -464,8 +476,10 @@ def main():
                "grok": {"ask", "wait", "answer", "retry", "recover", "pending"}}
     if args.command not in allowed[args.role]:
         parser.error("invalid command for this role")
-    if args.role == "grok" and args.command == "ask" and args.to != "dot":
-        parser.error("grok ask requires --to dot")
+    if args.role == "grok" and args.command == "ask" and args.to not in ("dot", "muse"):
+        parser.error("grok ask requires --to dot or --to muse")
+    if args.role == "muse" and args.command == "ask" and args.to == "muse":
+        parser.error("muse ask cannot target muse")
     try:
         cfg = config(args.config)
         journal = Journal(args.config.with_suffix(".sqlite3"))

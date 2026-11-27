@@ -391,16 +391,38 @@ class Ledger:
             db.execute("UPDATE requests SET wait_end=? WHERE id=?", (end, request_id))
             return {"state": end, "request_id": request_id}
 
-    def acknowledge(self, request_id, result_id):
+    def peek(self, request_id):
+        with self.transaction(write=False) as db:
+            row = self.request(db, request_id)
+            return {
+                "request_id": row["id"],
+                "phase": row["phase"],
+                "claim": row["claim"],
+                "accepted": row["accepted"],
+                "wait_end": row["wait_end"],
+                "result_id": row["result_id"],
+                "kind": row["kind"],
+                "text": row["answer"],
+                "saved": row["saved"],
+                "delivered": row["delivered"],
+                "submitted": row["submitted"],
+            }
+
+    def acknowledge(self, request_id, result_id, *, delivered_kind="stdout"):
         with self.transaction() as db:
             row = self.request(db, request_id)
             if not row["result_id"] or row["result_id"] != result_id:
                 raise Rejected("result_not_available")
             now = self.now()
             db.execute("""
-                UPDATE requests SET delivered=coalesce(delivered,?),delivered_kind='stdout'
+                UPDATE requests
+                SET delivered=coalesce(delivered,?),
+                    delivered_kind=CASE
+                        WHEN delivered_kind IS NULL OR delivered_kind='followup' THEN ?
+                        ELSE delivered_kind
+                    END
                 WHERE id=?
-            """, (now, request_id))
+            """, (now, delivered_kind, request_id))
             if row["delivered"] is None:
                 self.note_activity(db, row["wake"], now)
             if row["reuses"]:

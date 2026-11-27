@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -42,7 +43,9 @@ EVENT = re.compile(
     r"\b(?:INFO|WARNING|ERROR) "
     r"(submit|helper_pull|answer|ack|wake_queued|wake_accepted|wake_rejected|wake_unknown|"
     r"status_unavailable|bridge_ready|wake_worker_storage_error|bridge_storage_error|"
-    r"dot_subscription_available|dot_subscription_unavailable|route_expired)\b"
+    r"dot_subscription_available|dot_subscription_unavailable|route_expired|"
+    r"muse_delivery_accepted|muse_delivery_failed|muse_outbox_expired|"
+    r"muse_gadget_available|muse_gadget_unavailable)\b"
 )
 
 
@@ -185,10 +188,22 @@ def route_queues(path, now):
     return queues, owner if isinstance(owner, str) and DOT_OWNER.fullmatch(owner) else None
 
 
-def dot_subscription(path, now, owner):
-    from .dot_adapter import validate_openai_callback
-    from .dot_events import CallbackError
+def _official_openai_callback(url):
+    # Keep self-contained so standalone script and `ssh ... python3 -` execution need no package imports.
+    if (not isinstance(url, str) or len(url) > 4096
+            or any(not 33 <= ord(char) <= 126 for char in url)
+            or "#" in url or "\\" in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and host == "connectors.api.openai.com"
+            and parsed.netloc.lower() in (host, f"{host}:443"))
 
+
+def dot_subscription(path, now, owner):
     with open_ledger(path) as db:
         row = db.execute("""SELECT expires, url FROM dot_subscription
             WHERE slot=1 AND (? IS NULL OR owner=?)""", (owner, owner)).fetchone()
@@ -198,26 +213,136 @@ def dot_subscription(path, now, owner):
         # A lease from another bridge must not count as this Dot being online.
         return None
     expires = row["expires"]
-    try:
-        validate_openai_callback(row["url"])
-        official = True
-    except CallbackError:
-        official = False
+    official = _official_openai_callback(row["url"])
     return {"subscribed": expires > now and official,
             "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
 
 
-def routing_status(database, now):
-    database = database.expanduser()
+DEFAULT_MUSE_SOCKET = Path("/run/musegadget/musegadget.sock")
+
+
+def _probe_muse_socket(socket_path):
+    # Keep self-contained so remote `ssh ... python3 -` execution does not need package imports.
     try:
-        queues, owner = route_queues(Path(f"{database}.routes"), now)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2)
+            sock.connect(str(socket_path))
+            sock.sendall(b'{"op":"muse_name"}\n')
+            with sock.makefile("rb") as stream:
+                line = stream.readline(65537)
+        if not line or len(line) > 65536:
+            raise ValueError("invalid_socket_response")
+        reply = json.loads(line.decode("utf-8"))
+        if not isinstance(reply, dict):
+            raise ValueError("invalid_socket_response")
+    except (OSError, ValueError) as exc:
+        return {"connected": False, "muse_name": None, "error": type(exc).__name__}
+    if reply.get("ok") is True:
+        name = reply.get("muse_name")
+        return {"connected": True, "muse_name": name if isinstance(name, str) else None, "error": None}
+    error = re.sub(r"[\x00-\x1f\x7f]+", " ", str(reply.get("error") or "unavailable")).strip()[:120]
+    return {"connected": False, "muse_name": None, "error": error or "unavailable"}
+
+
+def muse_gadget_status(routes_path, now, *, muse_socket=None):
+    queued = 0
+    oldest_seconds = None
+    last_error = None
+    last_error_at = None
+    last_delivered_at = None
+    has_store_activity = False
+    routes_readable = False
+    stored_enabled = None
+    stored_socket = None
+    try:
+        with open_ledger(routes_path) as db:
+            db.execute("BEGIN")
+            routes_readable = True
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "muse_outbox" in tables:
+                total = db.execute("SELECT count(*) FROM muse_outbox").fetchone()[0]
+                if total:
+                    has_store_activity = True
+                row = db.execute("""SELECT count(*) AS queued, min(created) AS oldest
+                    FROM muse_outbox WHERE state='queued' AND deadline>?""", (now,)).fetchone()
+                queued = row["queued"]
+                if row["oldest"] is not None:
+                    oldest_seconds = max(0, int(now - row["oldest"]))
+            if "muse_status" in tables:
+                cols = {row[1] for row in db.execute("PRAGMA table_info(muse_status)")}
+                select_cols = ["last_error", "last_error_at", "last_delivered_at"]
+                if "enabled" in cols:
+                    select_cols.append("enabled")
+                if "socket_path" in cols:
+                    select_cols.append("socket_path")
+                status = db.execute(
+                    f"SELECT {', '.join(select_cols)} FROM muse_status WHERE slot=1"
+                ).fetchone()
+                if status is not None:
+                    last_error = status["last_error"]
+                    last_error_at = status["last_error_at"]
+                    last_delivered_at = status["last_delivered_at"]
+                    if "enabled" in cols:
+                        stored_enabled = status["enabled"]
+                    if "socket_path" in cols and isinstance(status["socket_path"], str) and status["socket_path"]:
+                        stored_socket = status["socket_path"]
+                    if any(value is not None for value in (last_error, last_error_at, last_delivered_at)):
+                        has_store_activity = True
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        pass
+    if muse_socket is None:
+        if stored_enabled == 0:
+            return None
+        if stored_enabled is None and not routes_readable:
+            return None
+    socket_path = Path(muse_socket) if muse_socket is not None else (
+        Path(stored_socket) if stored_socket else DEFAULT_MUSE_SOCKET
+    )
+    socket_probe_error = None
+    try:
+        socket_present = socket_path.exists()
+    except OSError as exc:
+        socket_present = False
+        socket_probe_error = type(exc).__name__
+    if muse_socket is None and stored_enabled != 1 and not socket_present and not has_store_activity:
+        return None
+    if socket_present:
+        live = _probe_muse_socket(socket_path)
+    else:
+        live = {"connected": False, "muse_name": None, "error": socket_probe_error or "socket_missing"}
+    return {
+        "connected": bool(live.get("connected")),
+        "muse_name": live.get("muse_name"),
+        "error": live.get("error"),
+        "queued": queued,
+        "oldest_seconds": oldest_seconds,
+        "last_error": last_error,
+        "last_error_at": last_error_at,
+        "last_delivered_at": last_delivered_at,
+    }
+
+
+def routing_status(database, now, *, muse_socket=None):
+    database = database.expanduser()
+    routes_path = Path(f"{database}.routes")
+    try:
+        queues, owner = route_queues(routes_path, now)
     except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
         queues = owner = None
     try:
         dot = dot_subscription(Path(f"{database}.dot"), now, owner)
     except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
         dot = None
-    return {"queues": queues, "dot": dot} if queues is not None or dot is not None else None
+    try:
+        muse = muse_gadget_status(routes_path, now, muse_socket=muse_socket)
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        muse = None
+    if queues is None and dot is None and muse is None:
+        return None
+    result = {"queues": queues, "dot": dot}
+    if muse is not None:
+        result["muse_gadget"] = muse
+    return result
 
 
 def request_detail(path, request_id):
@@ -272,7 +397,7 @@ def read_metadata():
     return data
 
 
-def snapshot(wake=None, limit=HISTORY_PAGE, *, database=DEFAULT_DATABASE, metadata=None):
+def snapshot(wake=None, limit=HISTORY_PAGE, *, database=DEFAULT_DATABASE, metadata=None, muse_socket=None):
     metadata = read_metadata() if metadata is None else metadata
     data = {**metadata, "errors": metadata["errors"].copy()}
     presence = read_presence(database, data["service"])
@@ -283,7 +408,7 @@ def snapshot(wake=None, limit=HISTORY_PAGE, *, database=DEFAULT_DATABASE, metada
     except (OSError, sqlite3.Error):
         data["ledger"] = None
         data["errors"]["ledger"] = "unavailable"
-    data["routing"] = routing_status(database, now)
+    data["routing"] = routing_status(database, now, muse_socket=muse_socket)
     data["helpers"] = presence["helpers"] if presence else None
     data["helper_window"] = presence["helper_window"] if presence else None
     return data
@@ -302,7 +427,7 @@ def public_health(url):
         return {"state": "unreachable", "ms": None}
 
 
-def make_server(port, target, *, listen="127.0.0.1", database=DEFAULT_DATABASE, health_url=None):
+def make_server(port, target, *, listen="127.0.0.1", database=DEFAULT_DATABASE, health_url=None, muse_socket=None):
     address = IPv4Address(listen)
     if listen != "127.0.0.1" and (target is not None or address not in TAILNET):
         raise ValueError("non-loopback access requires a Tailscale address and --local")
@@ -314,7 +439,11 @@ def make_server(port, target, *, listen="127.0.0.1", database=DEFAULT_DATABASE, 
 
     def read_remote(*args):
         # SSH passes the remote command through a shell. Preserve spaces and literal tildes.
-        remote_command = shlex.join(("python3", "-", "--database", str(database), *args))
+        remote_args = ["python3", "-", "--database", str(database)]
+        if muse_socket is not None:
+            remote_args += ["--muse-socket", str(muse_socket)]
+        remote_args.extend(args)
+        remote_command = shlex.join(remote_args)
         raw = command("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
                       "-o", "StrictHostKeyChecking=yes", "--", target, remote_command,
                       timeout=12, input=source)
@@ -330,7 +459,7 @@ def make_server(port, target, *, listen="127.0.0.1", database=DEFAULT_DATABASE, 
                 if metadata is None or time.monotonic() - metadata_at >= METADATA_SECONDS:
                     metadata, health = read_metadata(), public_health(health_url)
                     metadata_at = time.monotonic()
-                remote = snapshot(wake, limit, database=database, metadata=metadata)
+                remote = snapshot(wake, limit, database=database, metadata=metadata, muse_socket=muse_socket)
             else:
                 try:
                     options = ["--snapshot", "--limit", str(limit)]
@@ -427,6 +556,7 @@ def main():
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE,
                         help="ledger path on the machine running the bridge")
     parser.add_argument("--health-url", help="optional URL of the bridge health endpoint")
+    parser.add_argument("--muse-socket", type=Path, help="optional override path for musegadget.sock")
     remote = parser.add_mutually_exclusive_group()
     remote.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
     remote.add_argument("--request-detail", help=argparse.SUPPRESS)
@@ -434,7 +564,7 @@ def main():
     parser.add_argument("--limit", type=int, default=HISTORY_PAGE, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.snapshot:
-        print(json.dumps(snapshot(args.wake, args.limit, database=args.database)))
+        print(json.dumps(snapshot(args.wake, args.limit, database=args.database, muse_socket=args.muse_socket)))
         return
     if args.request_detail is not None:
         if not REQUEST_ID.fullmatch(args.request_detail):
@@ -446,7 +576,7 @@ def main():
         return
     try:
         server = make_server(args.port, args.ssh, listen=args.listen, database=args.database,
-                             health_url=args.health_url)
+                             health_url=args.health_url, muse_socket=args.muse_socket)
     except ValueError as exc:
         parser.error(str(exc))
     with server:

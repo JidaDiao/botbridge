@@ -181,11 +181,108 @@ class RoutedDashboardTests(unittest.TestCase):
         self.assertEqual(self.routes.read_bytes(), corrupt)
 
     def test_recent_routing_events_contain_only_names_and_timestamps(self):
-        events = ("dot_subscription_available", "dot_subscription_unavailable", "route_expired")
+        events = ("dot_subscription_available", "dot_subscription_unavailable", "route_expired",
+                  "muse_delivery_accepted", "muse_delivery_failed", "muse_outbox_expired",
+                  "muse_gadget_available", "muse_gadget_unavailable")
         lines = "\n".join(json.dumps({"MESSAGE": f"WARNING {event} private={self.body}",
                                      "__REALTIME_TIMESTAMP": "2000000"}) for event in events)
         with patch.object(dashboard, "command", return_value=lines):
             self.assertEqual(dashboard.recent_events(), [{"at": 2.0, "kind": event} for event in events])
+
+    def test_muse_gadget_status_reports_socket_queue_and_errors_without_private_leaks(self):
+        import socket as std_socket
+        import threading
+
+        router = Router(self.routes, self.ledger, lambda: None,
+                        binding=(self.chat, self.bot, self.owner), now=lambda: self.now, muse_enabled=True)
+        router.submit("grok", "muse", "a" * 32, self.body)
+        job = router.claim_muse()
+        router.muse_delivery(job["id"], "offline", error="not_connected")
+
+        sock_path = self.database.parent / "muse.sock"
+        ready = threading.Event()
+        stop = threading.Event()
+
+        def serve():
+            with std_socket.socket(std_socket.AF_UNIX, std_socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(4)
+                srv.settimeout(0.2)
+                ready.set()
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    with conn:
+                        req = json.loads(conn.makefile("rb").readline())
+                        if req.get("op") == "muse_name":
+                            conn.sendall(json.dumps({"ok": True, "muse_name": "测试Muse"}).encode() + b"\n")
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(2))
+        try:
+            with patch.object(dashboard.time, "time", return_value=self.now + 15):
+                data = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None},
+                                          muse_socket=sock_path)["routing"]
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+
+        self.assertEqual(data["muse_gadget"], {
+            "connected": True,
+            "muse_name": "测试Muse",
+            "error": None,
+            "queued": 1,
+            "oldest_seconds": 15,
+            "last_error": "not_connected",
+            "last_error_at": self.now,
+            "last_delivered_at": None,
+        })
+        serialized = json.dumps(data)
+        self.assertNotIn(self.body, serialized)
+        self.assertNotIn(str(sock_path), serialized)
+
+    def test_muse_gadget_status_handles_permission_error_degraded_and_legacy_modes(self):
+        # 1. Legacy-only deployment (no .routes file) must stay routing=None even if default socket exists.
+        fake_sock = self.database.parent / "host-default.sock"
+        fake_sock.write_text("", encoding="utf-8")
+        with patch.object(dashboard, "DEFAULT_MUSE_SOCKET", fake_sock):
+            legacy = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None})
+        self.assertIsNone(legacy["routing"])
+
+        # 2. Degraded mode (muse_enabled=False) must not report Muse Gadget online even if socket exists
+        #    and even if historical outbox rows exist.
+        router_on = Router(self.routes, self.ledger, lambda: None,
+                           binding=(self.chat, self.bot, self.owner), now=lambda: self.now, muse_enabled=True)
+        router_on.submit("grok", "muse", "b" * 32, self.body)
+        Router(self.routes, self.ledger, lambda: None,
+               binding=(self.chat, self.bot, self.owner), now=lambda: self.now, muse_enabled=False)
+        with patch.object(dashboard, "DEFAULT_MUSE_SOCKET", fake_sock):
+            degraded = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None})["routing"]
+        self.assertNotIn("muse_gadget", degraded)
+
+        # 3. PermissionError when stat'ing socket directory must not crash dashboard snapshot.
+        Router(self.routes, self.ledger, lambda: None,
+               binding=(self.chat, self.bot, self.owner), now=lambda: self.now, muse_enabled=True)
+        with patch.object(Path, "exists", side_effect=PermissionError("denied")):
+            res = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None},
+                                     muse_socket=fake_sock)["routing"]["muse_gadget"]
+        self.assertEqual(res["connected"], False)
+        self.assertEqual(res["error"], "PermissionError")
+
+        # 4. Standalone script execution (as used by gb-muse-dashboard.service and --ssh) works with zero relative imports.
+        import subprocess
+        import sys
+        import time
+        self.create_dot(time.time() + 3600)
+        raw = subprocess.check_output(
+            [sys.executable, "-B", dashboard.__file__, "--database", str(self.database), "--snapshot"],
+            text=True,
+        )
+        parsed = json.loads(raw)
+        self.assertTrue(parsed["routing"]["dot"]["subscribed"])
 
 
 if __name__ == "__main__":

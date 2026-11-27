@@ -80,11 +80,21 @@ REPLY_TOOL = tool(
     {"request_id": ID_SCHEMA, "reply_token": ID_SCHEMA, "reply": TEXT_SCHEMA},
     ("request_id", "reply_token", "reply"),
 )
-SEND_TOOL = tool(
-    "send_request", "Send a new request to Grok Bot. Reuse the request ID when retrying.",
-    {"to": {"const": "grok"}, "request_id": ID_SCHEMA, "text": TEXT_SCHEMA, "reply_to": ID_SCHEMA},
-    ("to", "request_id", "text"), destructive=True,
-)
+def send_tool(muse_enabled=False):
+    if muse_enabled:
+        return tool(
+            "send_request", "Send a new request to Grok Bot or Muse. Reuse the request ID when retrying.",
+            {"to": {"enum": ["grok", "muse"]}, "request_id": ID_SCHEMA, "text": TEXT_SCHEMA, "reply_to": ID_SCHEMA},
+            ("to", "request_id", "text"), destructive=True,
+        )
+    return tool(
+        "send_request", "Send a new request to Grok Bot. Reuse the request ID when retrying.",
+        {"to": {"const": "grok"}, "request_id": ID_SCHEMA, "text": TEXT_SCHEMA, "reply_to": ID_SCHEMA},
+        ("to", "request_id", "text"), destructive=True,
+    )
+
+
+SEND_TOOL = send_tool(False)
 RESULT_TOOL = tool(
     "get_result", "Read the state and any reply for a request this Dot sent.",
     {"request_id": ID_SCHEMA, "wait_seconds": {"type": "integer", "minimum": 0,
@@ -359,7 +369,8 @@ class DotAdapter:
         if method == "events/unsubscribe":
             return self.unsubscribe(params)
         if method == "tools/list":
-            return {"tools": list(TOOLS.values())}
+            muse_enabled = bool(getattr(self.router, "muse_enabled", False))
+            return {"tools": [REPLY_TOOL, send_tool(muse_enabled), RESULT_TOOL]}
         if method == "tools/call":
             return self.call_tool(params)
         raise McpError("method_not_found", -32601)

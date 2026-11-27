@@ -68,14 +68,23 @@ printf '%s\n' '请列出这个方案中还需确认的三项条件。' |
 
 ## 可选的 Muse、Grok Bot 和 Dot 统一路由
 
-启用后可走四条委托路径。Muse 可以发给 Grok Bot 或 Dot，Grok Bot 可以发给 Dot，Dot 可以发给 Grok Bot。现有 Muse 向 Grok Bot 的命令仍然可用。Muse Gadget 入站暂缓。Grok Bot 和 Dot 给 Muse 的答复仍回到原调用。
+启用后支持三方统一路由。默认（未开启 Muse Gadget SDK 退化模式）支持四条路径：Muse 可以发给 Grok Bot 或 Dot，Grok Bot 可以发给 Dot，Dot 可以发给 Grok Bot，回包回到原调用。开启 Muse Gadget SDK 主模式后，补齐 `Grok Bot → Muse` 与 `Dot → Muse` 实现六向全双工，并且所有发往 Muse 的入站委托与异步回包统一经本地 Unix Socket 推送到绑定的 Muse 侧聊；Muse 信使提交受理即返回，与退化同步轮询模式严格互斥。
 
 ### 启用和部署
 
 1. 保留原桥接配置，再加入两个字段。为 `dot_mcp_key` 生成 32–128 字符的随机 URL-safe 密钥。另生成一枚独立的 Grok 发件令牌，将它的 SHA-256 十六进制值保存为 `grok_send_token_sha256`。两枚密钥可用 `secrets.token_urlsafe(32)` 分别生成。原始 Grok 发件令牌只存于 Grok 发件配置。Muse、Grok 发件、Dot MCP 和现有 Grok Webhook 凭据各自保管。
-2. 继续由现有的 `gb-muse.service` 启动 `python3 -m gb_muse.server`，使用原来的 `--database`。启用时会在同目录创建追加 `.routes` 和 `.dot` 后缀的 SQLite 文件，分别保存委托和 Dot 订阅。把它们和原账本一起备份，限制配置与日志的访问权限。路由账本绑定当前 Muse 聊天、Grok Bot 和 Dot 密钥，更换绑定需要先处理旧委托并另行迁移或启用新账本。
-3. 为 `public_base` 和各端 `base` 使用同一固定 HTTPS 源地址。反向代理继续转发原路径、新增的 `/v2/`、`/mcp/` 和查询参数，保留 `Authorization`、`X-Bridge-Chat`、`Origin` 和 `MCP-Protocol-Version` 请求头。保持上文的长轮询超时设置，并从代理访问日志和监控中排除带密钥的 MCP 路径。
-4. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，订阅 `bridge.request.created`。桥接器验证签名回调的挑战后才启用单个订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的 `subscribed` 和 `expires_at`。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托在有效期内等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` 表示订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
+2. 如需启用 **Muse Gadget SDK 主模式**（六向全双工），在服务端配置中新增 `muse_gadget`：
+   ```json
+   "muse_gadget": {
+     "enabled": true,
+     "session_id": "REPLACE_WITH_MUSE_SIDE_CHAT_UUID",
+     "socket": "/run/musegadget/musegadget.sock"
+   }
+   ```
+   其中 `socket` 可省略（默认 `/run/musegadget/musegadget.sock`）。将 `enabled` 设为 `false` 即可无缝切回退化同步回包模式。开启 SDK 主模式后，Muse 侧必须显式传 `--to grok` 或 `--to dot`（旧版无 `--to` 的 `/v1/muse/submit` 会返回 `409 muse_gadget_mode_active` 以确保严格互斥）；已送达的异步委托不设 10 分钟答复关单限制，对方晚到回复照常送达；仅在 SDK 推送终态失败时，`recover` 可兜底取回已保存答复。`musegadget.sock` 为至少送达一次语义（超时或重启可能导致重发），Muse 侧应按 `[request_id：...]` 去重。
+3. 继续由现有的 `gb-muse.service` 启动 `python3 -m gb_muse.server`，使用原来的 `--database`。启用时会在同目录创建追加 `.routes` 和 `.dot` 后缀的 SQLite 文件，分别保存委托和 Dot 订阅。把它们和原账本一起备份，限制配置与日志的访问权限。路由账本绑定当前 Muse 聊天、Grok Bot 和 Dot 密钥，更换绑定需要先处理旧委托并另行迁移或启用新账本。
+4. 为 `public_base` 和各端 `base` 使用同一固定 HTTPS 源地址。反向代理继续转发原路径、新增的 `/v2/`、`/mcp/` 和查询参数，保留 `Authorization`、`X-Bridge-Chat`、`Origin` 和 `MCP-Protocol-Version` 请求头。保持上文的长轮询超时设置，并从代理访问日志和监控中排除带密钥的 MCP 路径。
+5. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，订阅 `bridge.request.created`。桥接器验证签名回调的挑战后才启用单个订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的 `subscribed`/`expires_at` 以及 `muse_gadget` 连通状态与投递队列。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托在有效期内等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` 表示订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
 
 若部署主机的系统 DNS 为 `connectors.api.openai.com` 返回代理虚拟地址，可设置 `"dot_callback_dns": "cloudflare"`。桥接器会优先使用系统 DNS。仅在这个域名的系统解析返回不安全地址时，才通过 Cloudflare 查询该公开域名的 A 记录，再验证公网地址和原域名的 TLS 证书。其他域名继续只用系统 DNS。
 
@@ -87,9 +96,12 @@ Muse 和 Grok 发件都使用新版客户端脚本。Muse 沿用原配置。Grok
 python3 client.py --config muse.json muse ask --to dot --text '请检查这个计划。'
 python3 client.py --config muse.json muse ask --to grok --text '请检查这个计划。'
 python3 client.py --config ./grok-sender/outbound.json grok ask --to dot --text '请核对这份摘要。'
+# 启用 muse_gadget 后支持发往 Muse，Muse 回复时带 --reply-to <request_id>
+python3 client.py --config ./grok-sender/outbound.json grok ask --to muse --text '请确认发布窗口。'
+python3 client.py --config muse.json muse ask --to grok --reply-to REQUEST_ID --text '本周五晚 22:00 可发布。'
 ```
 
-Dot 收件后使用事件中的 `request_id`、`reply_token` 调用 `submit_reply`，把正文作为 `reply`。Dot 发件时调用 `send_request`，指定 `to="grok"`、`text` 以及自己生成的 `request_id`，共 32 个小写十六进制字符。随后用 `get_result` 按同一编号取回 Grok 的答复。重试使用同一编号和原参数。
+Dot 收件后使用事件中的 `request_id`、`reply_token` 调用 `submit_reply`，把正文作为 `reply`。Dot 发件时调用 `send_request`，指定 `to="grok"`（启用 `muse_gadget` 时也支持 `to="muse"`）、`text` 以及自己生成的 `request_id`，共 32 个小写十六进制字符。随后用 `get_result` 按同一编号取回答复。重试使用同一编号和原参数。
 
 统一 HTTP 接口是 `POST /v2/requests` 和 `GET /v2/requests/<request_id>?wait=8`。提交数据包括 `request_id`、`to`、`text` 和可选的 `reply_to`。Muse 使用自己的 Bearer 令牌并传 `X-Bridge-Chat`（非 ASCII 或特殊字符使用 UTF-8 百分号编码）。Grok 只传独立的发件 Bearer。服务端响应带 `X-GB-Muse: 1`。客户端写出实际答复时状态为 `answered`。本地等待超时后，用原操作编号 `recover` 查询，或用 `retry` 幂等重试。
 

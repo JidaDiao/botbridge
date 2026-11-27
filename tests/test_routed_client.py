@@ -169,6 +169,125 @@ class RoutedClientTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid_chat"):
                 client.routed_identity("muse", {**self.muse, "chat": invalid})
 
+    def test_muse_sdk_mode_exits_on_intake_without_polling_and_supports_reply_saved(self):
+        origin = Mock()
+        seen_methods = []
+
+        def exchange(request, *, timeout):
+            seen_methods.append(request.get_method())
+            data = json.loads(request.data)
+            if data.get("reply_to"):
+                return WireResponse({"request_id": data["request_id"], "reply_to": data["reply_to"],
+                                     "state": "reply_saved", "duplicate": False})
+            return WireResponse({"request_id": data["request_id"], "state": "queued", "delivery": "muse_gadget"})
+
+        origin.open.side_effect = exchange
+        with patch.object(client.urllib.request, "build_opener", return_value=origin), \
+                patch.object(client, "emit") as emit:
+            self.assertEqual(client.perform("muse", "ask", self.ask("grok"), self.muse, self.journal), 0)
+            self.assertEqual(seen_methods, ["POST"])
+            self.assertEqual(emit.call_args.args[0]["delivery"], "muse_gadget")
+            self.assertEqual(self.journal.incomplete(), [])
+
+            self.assertEqual(client.perform("muse", "ask", self.ask("grok", reply_to="a" * 32),
+                                            self.muse, self.journal), 0)
+            self.assertEqual(seen_methods, ["POST", "POST"])
+            self.assertEqual(emit.call_args.args[0]["state"], "reply_saved")
+            self.assertEqual(self.journal.incomplete(), [])
+
+    def test_grok_ask_can_target_muse_and_wait_for_reply(self):
+        cfg = {"base": self.base, "token": "fixture-grok-send-token"}
+        replies = ["queued", "delivered", "answered"]
+
+        def exchange(_url, _token, data=None, **_options):
+            state = replies.pop(0)
+            if data is not None:
+                self.assertEqual(data["to"], "muse")
+                exchange.request_id = data["request_id"]
+            value = {"state": state, "request_id": exchange.request_id}
+            if state == "answered":
+                value.update(reply="Muse handled this.", kind="answer")
+            return value
+
+        with patch.object(client, "request_json", side_effect=exchange) as request, \
+                patch.object(client.time, "sleep"), patch.object(client, "emit") as emit:
+            self.assertEqual(client.perform("grok", "ask", self.ask("muse"), cfg, self.journal), 0)
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(emit.call_args.args[0]["reply"], "Muse handled this.")
+        self.assertEqual(self.journal.incomplete(), [])
+
+    def test_muse_sdk_retry_terminal_failure_exits_nonzero_and_recover_handles_pending_and_reply(self):
+        # 1. retry on expired/delivery_failed SDK request must exit 1 (not 0) and close journal.
+        for terminal in ("expired", "delivery_failed"):
+            req_id = "c" * 32
+            op = self.journal.save(
+                client.ROUTED_SUBMIT,
+                {"request_id": req_id, "to": "grok", "text": "retry check"},
+                target=json.dumps(["muse", self.base, self.muse["chat"]], ensure_ascii=False),
+            )
+            reply = {"request_id": req_id, "state": terminal, "delivery": "muse_gadget", "duplicate": True}
+            with patch.object(client, "request_json", return_value=reply), \
+                    patch.object(client, "emit") as emit:
+                code = client.perform("muse", "retry", SimpleNamespace(operation=op, timeout=5), self.muse, self.journal)
+            self.assertEqual(code, 1)
+            self.assertEqual(emit.call_args.args[0]["state"], terminal)
+            self.assertEqual(self.journal.incomplete(), [])
+
+        # 2. recover on queued SDK request confirms async intake, closes journal, and exits 0.
+        queued_id = "d" * 32
+        op_q = self.journal.save(
+            client.ROUTED_SUBMIT,
+            {"request_id": queued_id, "to": "dot", "text": "recover queued"},
+            target=json.dumps(["muse", self.base, self.muse["chat"]], ensure_ascii=False),
+        )
+        with patch.object(client, "request_json",
+                          return_value={"request_id": queued_id, "state": "queued", "delivery": "muse_gadget"}), \
+                patch.object(client, "emit") as emit:
+            code = client.perform("muse", "recover", SimpleNamespace(operation=op_q, timeout=5), self.muse, self.journal)
+        self.assertEqual(code, 0)
+        self.assertEqual(emit.call_args.args[0]["delivery"], "muse_gadget")
+        self.assertEqual(self.journal.incomplete(), [])
+
+        # 3. recover on --reply-to reply and on failed-push reply fallback both exit 0 and close journal.
+        reply_op_id = "e" * 32
+        op_r = self.journal.save(
+            client.ROUTED_SUBMIT,
+            {"request_id": reply_op_id, "to": "grok", "reply_to": "a" * 32, "text": "ack"},
+            target=json.dumps(["muse", self.base, self.muse["chat"]], ensure_ascii=False),
+        )
+        with patch.object(client, "request_json",
+                          return_value={"request_id": reply_op_id, "reply_to": "a" * 32, "state": "reply_saved"}), \
+                patch.object(client, "emit"):
+            self.assertEqual(
+                client.perform("muse", "recover", SimpleNamespace(operation=op_r, timeout=5), self.muse, self.journal), 0
+            )
+        self.assertEqual(self.journal.incomplete(), [])
+
+        fb_id = "f" * 32
+        op_f = self.journal.save(
+            client.ROUTED_SUBMIT,
+            {"request_id": fb_id, "to": "dot", "text": "recover fallback"},
+            target=json.dumps(["muse", self.base, self.muse["chat"]], ensure_ascii=False),
+        )
+        with patch.object(client, "request_json", return_value={
+            "request_id": fb_id, "state": "answered", "reply": "兜底取回的答复",
+            "delivery": "muse_gadget", "muse_delivery": "failed",
+        }), patch.object(client, "emit") as emit:
+            self.assertEqual(
+                client.perform("muse", "recover", SimpleNamespace(operation=op_f, timeout=5), self.muse, self.journal), 0
+            )
+        self.assertEqual(emit.call_args.args[0]["reply"], "兜底取回的答复")
+        self.assertEqual(self.journal.incomplete(), [])
+
+        # 4. Legacy v1 muse ask (without --to) rejected by SDK mode gives clear guidance and closes journal.
+        err = client.APIError("muse_gadget_mode_active", 409, bridge_response=True)
+        with patch.object(client, "post", side_effect=err), patch.object(client, "emit") as emit:
+            code = client.perform("muse", "ask", SimpleNamespace(to=None, text="旧命令", reply_to=None, timeout=None),
+                                  self.muse, self.journal)
+        self.assertEqual(code, 1)
+        self.assertIn("--to grok", emit.call_args.args[0]["message"])
+        self.assertEqual(self.journal.incomplete(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
