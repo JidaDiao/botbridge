@@ -136,9 +136,9 @@
       </div>
       <ul class="session-list" id="runs"><li class="empty">正在读取账本…</li></ul>
     </nav>
-    <section class="room" aria-label="Muse 和 Grok Bot 的对话">
+    <section class="room" aria-label="Grok Bot 桥接对话">
       <div class="people">
-        <div class="person"><span class="avatar" aria-hidden="true">M</span><div><strong>Muse</strong><p class="muted">发出委托</p></div></div>
+        <div class="person"><span class="avatar" id="room-source-avatar" aria-hidden="true">M</span><div><strong id="room-source">Muse</strong><p class="muted">发出委托</p></div></div>
         <div class="person"><div><strong>Grok Bot</strong><p class="muted" id="room-helper">等待采集</p></div><span class="avatar grok" aria-hidden="true">G</span></div>
       </div>
       <div class="chat" id="chat" role="region" aria-label="桥接消息" tabindex="0">
@@ -159,6 +159,10 @@
       <section class="section" aria-labelledby="service-title">
         <div class="line"><h2 id="service-title">桥接服务</h2><span class="tag dot" id="service-state">等待采集</span></div>
         <dl id="service-meta"></dl>
+      </section>
+      <section class="section" id="routing-section" aria-labelledby="routing-title" hidden>
+        <div class="line"><h2 id="routing-title">投递队列</h2><span class="tag dot" id="dot-subscription">等待采集</span></div>
+        <dl id="routing-meta"></dl>
       </section>
       <section class="section"><details><summary>最近服务事件</summary><ul class="events" id="events"></ul></details></section>
     </aside>
@@ -181,7 +185,8 @@
   const eventNames = {submit:'Muse 提交委托', helper_pull:'Grok 领取委托', answer:'Grok 保存回复',
     ack:'Muse 确认交付', bridge_ready:'桥接服务启动', wake_accepted:'Webhook 已受理',
     wake_queued:'唤醒等待重试', wake_rejected:'唤醒失败', wake_unknown:'唤醒回执未知', status_unavailable:'状态查询失败',
-    wake_worker_storage_error:'唤醒任务存储异常', bridge_storage_error:'接口存储异常'};
+    wake_worker_storage_error:'唤醒任务存储异常', bridge_storage_error:'接口存储异常',
+    dot_subscription_available:'Dot 订阅可用', dot_subscription_unavailable:'Dot 订阅不可用', route_expired:'路由任务到期'};
 
   const step = 60;
   let wake = '', limit = step, auto = true, older = false;
@@ -249,6 +254,10 @@
     const key = JSON.stringify([run?.id, run?.phase, messages]);
     if (key === threadKey) return;
     threadKey = key;
+    const dot = messages.some(record => record.source === 'dot');
+    const muse = messages.some(record => record.side === 'muse' && record.source !== 'dot');
+    $('room-source').textContent = dot ? (muse ? 'Muse / Dot' : 'Dot') : 'Muse';
+    $('room-source-avatar').textContent = dot ? (muse ? 'M/D' : 'D') : 'M';
     const chat = $('chat');
     const oldTop = chat.scrollTop;
     const oldHeight = chat.scrollHeight;
@@ -261,7 +270,7 @@
       const head = el('div', '', 'who muted');
       const detail = grok ? [kinds[record.kind], record.delivered ? '已交付' : '待确认交付'] :
         [states[record.state], endings[record.wait_end ?? record.wait_window]];
-      head.append(el('strong', grok ? 'Grok Bot' : 'Muse'), el('time', time(record.at)),
+      head.append(el('strong', grok ? 'Grok Bot' : record.source === 'dot' ? 'Dot' : 'Muse'), el('time', time(record.at)),
         el('span', detail.filter(Boolean).join(' · ')));
       const bubble = el('div', '', 'bubble');
       bubble.append(el('span', (record.reply_to ? '回复委托 ' : '委托 ') + short(record.reply_to ?? record.id), 'muted code'),
@@ -343,6 +352,26 @@
     const emptyEvents = Array.isArray(remote?.events) && !remote.errors?.events ? '暂无服务事件。' : '未能读取服务日志。';
     $('events').replaceChildren(...(events.length ? events : [el('li', emptyEvents, 'muted')]));
   }
+  function showRouting(routing) {
+    $('routing-section').hidden = !routing;
+    if (!routing) return;
+    const dot = routing.dot;
+    const expiry = Date.parse(dot?.expires_at);
+    const label = !dot ? '订阅未取得' : dot.subscribed ? 'Dot 订阅有效' :
+      Number.isFinite(expiry) ? 'Dot 订阅已过期' : 'Dot 待订阅';
+    status('dot-subscription', label, dot?.subscribed ? 'good' : 'warn');
+    const counts = [['Dot', 'dot'], ['Grok Bot', 'grok']].map(([name, key]) => {
+      const queue = routing.queues?.[key];
+      if (!queue) return [name, '未取得'];
+      const count = queue.queued + ' 条待投递';
+      const age = queue.oldest_seconds;
+      return [name, age == null ? count : count + ' · 最早等待 ' + age + ' 秒'];
+    });
+    rows('routing-meta', [
+      ...counts,
+      ...(Number.isFinite(expiry) ? [['Dot 订阅到期', time(expiry / 1000)]] : [])
+    ]);
+  }
   function schedule() {
     clearTimeout(timer);
     if (auto && !document.hidden && !pending) timer = setTimeout(refresh, 5000);
@@ -371,6 +400,7 @@
       showWaiting(ledger);
       showHelper(remote);
       showService(remote, health);
+      showRouting(remote?.routing);
       if (ledger) {
         wake = ledger.selected?.id ?? '';
         showRuns(ledger.runs);
@@ -383,6 +413,7 @@
         showWaiting(null);
         showHelper(null);
         showService(null, null);
+        showRouting(null);
       }
     } finally {
       if (pending === read) {

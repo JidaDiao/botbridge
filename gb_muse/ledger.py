@@ -350,7 +350,7 @@ class Ledger:
     @staticmethod
     def result(row):
         return {"state": "result", "request_id": row["id"], "result_id": row["result_id"],
-                "kind": row["kind"], "text": row["answer"]}
+                "kind": row["kind"], "text": row["answer"], "saved": row["saved"]}
 
     def view(self, request_id, *, recovery=False, status=None):
         with self.transaction() as db:

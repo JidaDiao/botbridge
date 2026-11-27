@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv4Network
 import json
@@ -19,6 +20,7 @@ from urllib.request import urlopen
 SERVICE = "gb-muse.service"
 DEFAULT_DATABASE = Path("~/.local/share/gb-muse/bridge.sqlite3")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+DOT_OWNER = re.compile(r"[0-9a-f]{64}")
 HISTORY_PAGE = 60
 TAILNET = IPv4Network("100.64.0.0/10")
 METADATA_SECONDS = 15
@@ -39,7 +41,8 @@ REQUESTS = """
 EVENT = re.compile(
     r"\b(?:INFO|WARNING|ERROR) "
     r"(submit|helper_pull|answer|ack|wake_queued|wake_accepted|wake_rejected|wake_unknown|"
-    r"status_unavailable|bridge_ready|wake_worker_storage_error|bridge_storage_error)\b"
+    r"status_unavailable|bridge_ready|wake_worker_storage_error|bridge_storage_error|"
+    r"dot_subscription_available|dot_subscription_unavailable|route_expired)\b"
 )
 
 
@@ -109,6 +112,7 @@ def ledger_status(path, now, *, wake=None, limit=HISTORY_PAGE, presence=None):
                 SELECT * FROM messages ORDER BY at DESC, side ASC, id DESC LIMIT :limit
             """, {"wake": selected["id"], "phase": selected["phase"], "limit": limit,
                   "now": now, "delivery": policy[0], "reply": policy[1]})]
+            annotate_dot_history(path, db, history)
 
         waiting = []
         if presence:
@@ -122,6 +126,98 @@ def ledger_status(path, now, *, wake=None, limit=HISTORY_PAGE, presence=None):
         waiting.sort(key=lambda item: (item["since"], item["id"]))
         return {"counts": counts, "waiting": waiting, "runs": runs, "selected": selected,
                 "messages": list(reversed(history)), "monitoring": presence is not None}
+
+
+def route_binding(db):
+    try:
+        row = db.execute("SELECT name FROM route_binding WHERE slot=1").fetchone()
+        binding = json.loads(row["name"]) if row else None
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    return binding if isinstance(binding, list) and len(binding) == 3 else None
+
+
+def annotate_dot_history(path, legacy, history):
+    submitted = {row["id"]: row for row in history if row["side"] == "muse"}
+    if not submitted:
+        return
+    try:
+        with open_ledger(Path(f"{path.expanduser()}.routes")) as routed:
+            routed.execute("BEGIN")
+            binding = route_binding(routed)
+            if binding is None:
+                return
+            legacy_binding = legacy.execute("SELECT chat, bot FROM binding WHERE singleton=1").fetchone()
+            if legacy_binding is None or list(legacy_binding) != binding[:2]:
+                return
+            matched = set()
+            request_ids = list(submitted)
+            # A large history page may exceed SQLite's variable limit.
+            for start in range(0, len(request_ids), 500):
+                batch = request_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                matches = routed.execute(f"""
+                    SELECT grok_id FROM route_requests
+                    WHERE source='dot' AND target='grok' AND state IN ('handoff','forwarded')
+                        AND grok_id IN ({placeholders})
+                """, batch)
+                matched.update(row["grok_id"] for row in matches)
+    except (OSError, sqlite3.Error):
+        return
+    for request_id in matched:
+        submitted[request_id]["source"] = "dot"
+
+
+def route_queues(path, now):
+    queues = {target: {"queued": 0, "oldest_seconds": None} for target in ("dot", "grok")}
+    with open_ledger(path) as db:
+        db.execute("BEGIN")
+        rows = db.execute("""
+            SELECT target, count(*) AS queued, min(created) AS oldest
+            FROM route_requests
+            WHERE target IN ('dot','grok') AND state IN ('queued','handoff') AND deadline>?
+            GROUP BY target
+        """, (now,))
+        for row in rows:
+            queues[row["target"]] = {"queued": row["queued"], "oldest_seconds": max(0, int(now - row["oldest"]))}
+        binding = route_binding(db)
+        owner = binding[2] if binding else None
+    return queues, owner if isinstance(owner, str) and DOT_OWNER.fullmatch(owner) else None
+
+
+def dot_subscription(path, now, owner):
+    from .dot_adapter import validate_openai_callback
+    from .dot_events import CallbackError
+
+    with open_ledger(path) as db:
+        row = db.execute("""SELECT expires, url FROM dot_subscription
+            WHERE slot=1 AND (? IS NULL OR owner=?)""", (owner, owner)).fetchone()
+    if row is None:
+        return {"subscribed": False, "expires_at": None}
+    if owner is None:
+        # A lease from another bridge must not count as this Dot being online.
+        return None
+    expires = row["expires"]
+    try:
+        validate_openai_callback(row["url"])
+        official = True
+    except CallbackError:
+        official = False
+    return {"subscribed": expires > now and official,
+            "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
+
+
+def routing_status(database, now):
+    database = database.expanduser()
+    try:
+        queues, owner = route_queues(Path(f"{database}.routes"), now)
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        queues = owner = None
+    try:
+        dot = dot_subscription(Path(f"{database}.dot"), now, owner)
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        dot = None
+    return {"queues": queues, "dot": dot} if queues is not None or dot is not None else None
 
 
 def request_detail(path, request_id):
@@ -187,6 +283,7 @@ def snapshot(wake=None, limit=HISTORY_PAGE, *, database=DEFAULT_DATABASE, metada
     except (OSError, sqlite3.Error):
         data["ledger"] = None
         data["errors"]["ledger"] = "unavailable"
+    data["routing"] = routing_status(database, now)
     data["helpers"] = presence["helpers"] if presence else None
     data["helper_window"] = presence["helper_window"] if presence else None
     return data

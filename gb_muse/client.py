@@ -4,8 +4,10 @@
 import argparse
 from contextlib import closing
 from email.utils import parsedate_to_datetime
+import hashlib
 from http.client import HTTPException
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -20,6 +22,11 @@ import urllib.request
 
 MAX_BODY = 256 * 1024
 PENDING = {"queued", "waiting"}
+ROUTED_SUBMIT = "routed_submit"
+ROUTED_PENDING = {"queued", "delivered"}
+ROUTED_TERMINAL = {"answered", "delivery_failed", "expired"}
+ROUTED_TIMEOUT = 300
+ROUTED_POLL_SECONDS = 8
 MESSAGES = {
     "idle_no_reply": "桥接讨论连续十分钟没有新的收发活动，本次等待已结束。请另发请求询问原任务的进展或结果。",
     "work_unknown": "已等待十分钟仍未收到回复，Grok 的工作状态未知。请另发一条普通请求，询问原任务的进展或结果。",
@@ -42,6 +49,10 @@ class APIError(Exception):
 
 
 class JournalTargetError(ValueError):
+    pass
+
+
+class WaitExpired(Exception):
     pass
 
 
@@ -81,19 +92,34 @@ def retry_delay(header):
         return 0
 
 
-def post(url, token, data, timeout=20, *, attempts=1, expect_bridge=False):
-    request = urllib.request.Request(url, data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token}, method="POST")
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise WaitExpired
+    return seconds
+
+
+def request_json(url, token, data=None, timeout=20, *, attempts=1, expect_bridge=False,
+                 headers=None, deadline=None, success=(200,), method=None):
+    request_headers = {"Authorization": "Bearer " + token, **(headers or {})}
+    body = None
+    if data is not None or method == "POST":
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        request_headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
     for attempt in range(attempts):
+        attempt_timeout = timeout if deadline is None else min(timeout, remaining(deadline))
         try:
-            with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
-                if response.status != 200:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=attempt_timeout) as response:
+                if response.status not in success:
                     raise ValueError("unexpected_success_status")
                 if expect_bridge and response.headers.get("X-GB-Muse") != "1":
                     raise ValueError("unexpected_response_origin")
                 value = json.loads(response.read(MAX_BODY * 4))
                 if not isinstance(value, dict):
                     raise ValueError("invalid_response")
+                if deadline is not None:
+                    remaining(deadline)
                 return value
         except urllib.error.HTTPError as exc:
             with exc:
@@ -113,8 +139,16 @@ def post(url, token, data, timeout=20, *, attempts=1, expect_bridge=False):
             error = APIError("transport_" + type(exc).__name__,
                              not_sent=isinstance(exc, (ConnectionRefusedError, socket.gaierror)))
         if attempt + 1 < attempts:
-            time.sleep(0.5 * 2 ** attempt)
+            backoff = 0.5 * 2 ** attempt
+            time.sleep(backoff if deadline is None else min(backoff, remaining(deadline)))
+    if deadline is not None:
+        remaining(deadline)
     raise error
+
+
+def post(url, token, data, timeout=20, *, attempts=1, expect_bridge=False):
+    return request_json(url, token, data, timeout, attempts=attempts, expect_bridge=expect_bridge,
+                        method="POST")
 
 
 def emit(data, stream=sys.stdout):
@@ -142,6 +176,13 @@ class Journal:
                        (operation, route, json.dumps(payload, ensure_ascii=False), time.time(), target))
         return operation
 
+    def route(self, operation):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT route FROM operations WHERE id=?", (operation,)).fetchone()
+        if not row:
+            raise ValueError("operation_not_found_in_journal")
+        return row[0]
+
     def load(self, operation, *, target=None, original_target=None, ack_only=False):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -152,9 +193,14 @@ class Journal:
             payload = json.loads(raw)
             if target is not None:
                 role, base, peer = json.loads(target)
-                if role != ("muse" if route == "submit" else "grok"):
+                original_role = json.loads(stored)[0] if route == ROUTED_SUBMIT and stored else (
+                    "muse" if route == "submit" else "grok"
+                )
+                if role != original_role:
                     raise JournalTargetError("wrong_journal_role")
                 if stored is None:
+                    if route == ROUTED_SUBMIT:
+                        raise JournalTargetError("operation_destination_mismatch")
                     # Old journals did not record the destination. Never infer it from a changed config.
                     if original_target != [base, peer]:
                         raise JournalTargetError("original_destination_required")
@@ -188,9 +234,100 @@ class Journal:
             return db.execute("SELECT owner FROM identity WHERE slot=1").fetchone()[0]
 
 
+def routed_identity(role, cfg):
+    if role == "muse":
+        return cfg["token"], cfg["chat"], {"X-Bridge-Chat": cfg["chat"]}
+    if "send_token" in cfg:
+        token = cfg["send_token"]
+    elif "wake" not in cfg:
+        token = cfg["token"]
+    else:
+        raise ValueError("outbound_grok_token_required")
+    if not isinstance(token, str) or not token or ("wake" in cfg and token == cfg.get("token")):
+        raise ValueError("outbound_grok_token_required")
+    # The Grok sender has no helper wake. Pin replays to the configured outbound identity.
+    return token, hashlib.sha256(token.encode("utf-8")).hexdigest(), {}
+
+
+def perform_routed(role, command, args, cfg, journal, base):
+    token, peer, headers = routed_identity(role, cfg)
+    target = json.dumps([role, base, peer], ensure_ascii=False)
+    if command == "ask":
+        destination = args.to
+        if destination not in ({"grok", "dot"} if role == "muse" else {"dot"}):
+            raise ValueError("invalid_routed_destination")
+        payload = {"request_id": secrets.token_hex(16), "to": destination,
+                   "text": args.text if args.text is not None else sys.stdin.read()}
+        if args.reply_to:
+            payload["reply_to"] = args.reply_to
+        operation = journal.save(ROUTED_SUBMIT, payload, target=target)
+    else:
+        operation = args.operation
+        _, payload = journal.load(operation, target=target)
+
+    request_id = payload["request_id"]
+    emit({"operation": operation, "request_id": request_id}, sys.stderr)
+    request_url = base + "/v2/requests"
+    duration = getattr(args, "timeout", None)
+    deadline = time.monotonic() + (ROUTED_TIMEOUT if duration is None else duration)
+
+    def call(url, data=None):
+        result = request_json(url, token, data, headers=headers, attempts=3, expect_bridge=True,
+                              deadline=deadline, success=(200, 201, 202))
+        state = result.get("state")
+        if (result.get("request_id") != request_id or not isinstance(state, str)
+                or state not in ROUTED_PENDING | ROUTED_TERMINAL
+                or (state == "answered" and not isinstance(result.get("reply"), str))):
+            raise APIError("invalid_routed_response")
+        return result
+
+    def lookup():
+        # Leave time for the HTTP response when the caller chose a short deadline.
+        wait = max(0, min(ROUTED_POLL_SECONDS, int(remaining(deadline) - 0.25)))
+        return call(f"{request_url}/{request_id}?wait={wait}")
+
+    accepted = False
+    try:
+        if command == "recover":
+            result = lookup()
+        else:
+            result = call(request_url, payload)
+            accepted = True
+            while result["state"] in ROUTED_PENDING:
+                result = lookup()
+                if result["state"] in ROUTED_PENDING:
+                    time.sleep(min(0.1, remaining(deadline)))
+        emit(result)
+        if result["state"] in ROUTED_TERMINAL:
+            journal.done(operation)
+        return 0 if result["state"] == "answered" else 1
+    except WaitExpired:
+        emit({"state": "wait_timeout", "operation": operation, "request_id": request_id,
+              "intake": "accepted" if accepted else "unknown",
+              "message": "本地等待已结束。可用原操作编号 recover 查询，或 retry 重试同一次请求。"})
+        return 3
+    except APIError as exc:
+        rejected = exc.bridge_response and 400 <= exc.status < 500 and exc.status != 408
+        code = exc.code if exc.bridge_response or exc.status is None else f"http_{exc.status}"
+        emit({"state": "request_rejected" if rejected else "bridge_unavailable", "error": code,
+              "operation": operation, "request_id": request_id,
+              "intake": "accepted" if accepted else "rejected" if rejected else "unknown",
+              "message": "同一次交接请使用原操作编号。"})
+        return 1
+
+
 def perform(role, command, args, cfg, journal):
     local = cfg.get("allow_local") is True
     base = endpoint(cfg["base"], local, origin=True)
+    if command == "pending":
+        emit({"operations": journal.incomplete()})
+        return 0
+    is_routed_ask = command == "ask" and (getattr(args, "to", None) is not None or role == "grok")
+    is_routed_replay = command in ("retry", "recover") and journal.route(args.operation) == ROUTED_SUBMIT
+    if is_routed_ask or is_routed_replay:
+        return perform_routed(role, command, args, cfg, journal, base)
+    if getattr(args, "timeout", None) is not None or (role == "grok" and command == "recover"):
+        raise ValueError("routed_operation_required")
     if role == "muse":
         context = {"chat": cfg["chat"]}
     else:
@@ -201,9 +338,6 @@ def perform(role, command, args, cfg, journal):
         return post(base + "/v1/" + role + "/" + route, cfg["token"], {**context, **data},
                     timeout=timeout, attempts=attempts, expect_bridge=True)
 
-    if command == "pending":
-        emit({"operations": journal.incomplete()})
-        return 0
     if command == "ask":
         payload = {"request_id": secrets.token_hex(16), "text": args.text if args.text is not None else sys.stdin.read()}
         if args.reply_to:
@@ -281,6 +415,16 @@ def perform(role, command, args, cfg, journal):
                 pass
 
 
+def positive_seconds(value):
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number")
+    return seconds
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -290,6 +434,8 @@ def main():
     ask = sub.add_parser("ask")
     ask.add_argument("--text")
     ask.add_argument("--reply-to")
+    ask.add_argument("--to", choices=("dot", "grok"))
+    ask.add_argument("--timeout", type=positive_seconds, help="local wait limit for a routed request in seconds")
     wait = sub.add_parser("wait")
     wait.add_argument("--limit", type=int, default=4)
     wait.add_argument("--once", action="store_true", help="return pending after one poll if no messages arrived")
@@ -301,13 +447,17 @@ def main():
     for command in ("retry", "recover"):
         replay = sub.add_parser(command)
         replay.add_argument("operation")
+        replay.add_argument("--timeout", type=positive_seconds, help="local wait limit for a routed request in seconds")
         replay.add_argument("--original-target", nargs=2, metavar=("BASE", "CHAT_OR_WAKE"),
                             help="bind an old journal entry to its verified original bridge and chat or wake")
     sub.add_parser("pending")
     args = parser.parse_args()
-    allowed = {"muse": {"ask", "retry", "recover", "pending"}, "grok": {"wait", "answer", "retry", "pending"}}
+    allowed = {"muse": {"ask", "retry", "recover", "pending"},
+               "grok": {"ask", "wait", "answer", "retry", "recover", "pending"}}
     if args.command not in allowed[args.role]:
         parser.error("invalid command for this role")
+    if args.role == "grok" and args.command == "ask" and args.to != "dot":
+        parser.error("grok ask requires --to dot")
     try:
         cfg = config(args.config)
         journal = Journal(args.config.with_suffix(".sqlite3"))

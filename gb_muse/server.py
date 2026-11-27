@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import fcntl
+from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -21,12 +22,15 @@ import time
 from .client import APIError, MAX_BODY, config, endpoint, post
 from .ledger import Ledger, Rejected
 from .presence import Presence
+from .router import Router
 
 
 LOG = logging.getLogger("gb_muse")
 SCRIPT = Path(__file__).with_name("client.py")
 ID = re.compile(r"[0-9a-f]{32}")
 POLL_SECONDS = 12
+MAX_MCP_BATCH = 8
+ROUTED_RESULT = re.compile(r"/v2/requests/([0-9a-f]{32})(?:\?wait=([0-8]))?")
 FIELDS = {
     ("muse", "submit"): ({"request_id", "text"}, {"reply_to", "wait_id"}),
     ("muse", "watch"): ({"request_id"}, {"wait_id"}),
@@ -85,7 +89,7 @@ def validate(body, required, optional):
 
 
 class Bridge:
-    def __init__(self, cfg, ledger, status=None):
+    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None):
         self.cfg = cfg
         self.db = ledger
         self.status = status
@@ -93,6 +97,9 @@ class Bridge:
         self.changed = threading.Condition()
         self.script = SCRIPT.read_bytes()
         self.presence = None
+        self.router = router
+        self.dot = dot
+        self.routed_waiters = threading.BoundedSemaphore(12)
 
     def notify(self):
         with self.changed:
@@ -118,6 +125,12 @@ class Bridge:
             "first_message": {"request_id": run["request_id"], "text": run["body"], "reply_to": run["reply_to"]},
             "instructions": WAKE_INSTRUCTIONS,
         }
+        source = self.grok_sources([run["request_id"]]).get(run["request_id"])
+        if source:
+            payload["first_message"]["source"] = source
+        if source == "dot":
+            payload["instructions"] = WAKE_INSTRUCTIONS.replace(
+                "来自已绑定的 Muse 聊天。", "这是桥接器转来的委托，以取件消息中的来源为准。", 1)
         try:
             response = post(self.cfg["webhook_url"], self.cfg["webhook_key"], payload)
         except APIError as exc:
@@ -181,16 +194,91 @@ class Bridge:
         return value
 
     def watch_client(self, request_id, wait_id):
-        value = self.view(request_id)
+        value = self.muse_result(request_id)
         if self.presence:
             self.presence.muse(request_id, wait_id, value["state"])
         return value
 
+    def muse_result(self, request_id, recovery=False):
+        # Route projection needs the ledger save time; Muse clients do not.
+        value = self.view(request_id, recovery=recovery)
+        value.pop("saved", None)
+        return value
+
     def pull_helper(self, wake, token, owner, body):
         value = self.db.pull(wake, token, owner, body["pull_id"], body["limit"])
+        if value["state"] == "ready":
+            sources = self.grok_sources([message["request_id"] for message in value["messages"]])
+            for message in value["messages"]:
+                if message["request_id"] in sources:
+                    message["source"] = sources[message["request_id"]]
         if self.presence:
             self.presence.helper(wake, value["state"])
         return value
+
+    def grok_sources(self, request_ids):
+        if self.router:
+            try:
+                return self.router.grok_sources(request_ids)
+            except sqlite3.Error:
+                LOG.warning("grok_route_source_unavailable")
+        return {}
+
+    def auth_muse(self, token, chat):
+        expected = self.cfg.get("muse_token_sha256")
+        if expected:
+            provided = hashlib.sha256(token.encode("ascii")).hexdigest()
+        else:
+            expected = self.cfg["muse_token"]
+            provided = token
+        if not secrets.compare_digest(provided, expected):
+            raise Rejected("unauthorized", 401)
+        if chat != self.cfg["chat"]:
+            raise Rejected("wrong_chat", 403)
+
+    def routed_identity(self, token, chat):
+        if chat is not None:
+            self.auth_muse(token, chat)
+            return "muse"
+        expected = self.cfg.get("grok_send_token_sha256")
+        if expected and secrets.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), expected):
+            return "grok"
+        raise Rejected("unauthorized", 401)
+
+    def routed_request(self, source, payload):
+        required = {"request_id", "to", "text"}
+        if not required <= payload.keys() <= required | {"reply_to"}:
+            raise Rejected("invalid_fields", 400)
+        return self.router.submit(source, payload["to"], payload["request_id"], payload["text"], payload.get("reply_to"))
+
+    def routed_result(self, source, request_id, wait_seconds):
+        return self.router.result(source, request_id, wait_seconds)
+
+    def route_worker(self, target):
+        warned = None
+        next_check = 0
+        while not self.stop.is_set():
+            now = time.monotonic()
+            try:
+                if target == "dot":
+                    self.dot.dispatch()
+                    if now >= next_check:
+                        online = self.dot.health()["subscribed"]
+                        if online != warned:
+                            if online:
+                                LOG.info("dot_subscription_available")
+                            else:
+                                LOG.warning("dot_subscription_unavailable")
+                            warned = online
+                        next_check = now + 5
+                else:
+                    self.router.dispatch_grok()
+                    if now >= next_check:
+                        self.router.maintenance()
+                        next_check = now + 5
+            except sqlite3.Error:
+                LOG.exception("route_storage_error target=%s", target)
+            self.stop.wait(0.5)
 
     def handle(self, path, token, body):
         route = tuple(path.split("/")[2:])
@@ -198,16 +286,7 @@ class Bridge:
             raise Rejected("not_found", 404)
         role, action = route
         if role == "muse":
-            expected = self.cfg.get("muse_token_sha256")
-            if expected:
-                provided = hashlib.sha256(token.encode("ascii")).hexdigest()
-            else:
-                expected = self.cfg["muse_token"]
-                provided = token
-            if not secrets.compare_digest(provided, expected):
-                raise Rejected("unauthorized", 401)
-            if body.pop("chat", None) != self.cfg["chat"]:
-                raise Rejected("wrong_chat", 403)
+            self.auth_muse(token, body.pop("chat", None))
         else:
             wake, owner = body.pop("wake", None), body.pop("owner", None)
             if not identifier(wake) or not identifier(owner):
@@ -224,7 +303,7 @@ class Bridge:
                 self.presence.muse(body["request_id"], body["wait_id"], "ended")
             return result
         if action == "lookup":
-            return self.view(body["request_id"], recovery=True)
+            return self.muse_result(body["request_id"], recovery=True)
         if action == "pull":
             result = self.long_poll(lambda: self.pull_helper(wake, token, owner, body),
                                     {"pending"})
@@ -252,13 +331,16 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
             pass
 
         def respond(self, status, value):
-            raw = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode("utf-8")
+            raw = b"" if value is None else (
+                value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode("utf-8"))
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/x-python" if isinstance(value, bytes) else "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-GB-Muse", "1")
+                if status == 405:
+                    self.send_header("Allow", "POST")
                 self.end_headers()
                 self.wfile.write(raw)
             except OSError:
@@ -269,13 +351,67 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 self.respond(200, bridge.script)
             elif self.path == "/health":
                 self.respond(200, {"state": "ready"})
+            elif bridge.dot and self.path.isascii() and secrets.compare_digest(self.path, bridge.dot.mcp_path):
+                # The MCP endpoint uses JSON HTTP responses and has no SSE stream.
+                self.respond(405, None)
+            elif bridge.router and (self.path.startswith("/v2/requests/") or self.path == "/v2/health"):
+                try:
+                    source = self.routed_identity()
+                    if self.path == "/v2/health":
+                        value = {"state": "ready", "queues": bridge.router.health(), "dot": bridge.dot.health()}
+                    else:
+                        match = ROUTED_RESULT.fullmatch(self.path)
+                        if not match:
+                            raise Rejected("invalid_result_query", 400)
+                        value = bridge.routed_result(source, match[1], int(match[2] or 0))
+                except Rejected as exc:
+                    self.respond(exc.status, {"error": exc.code})
+                except sqlite3.Error:
+                    LOG.exception("bridge_storage_error")
+                    self.respond(503, {"error": "storage_unavailable"})
+                else:
+                    self.respond(200, value)
             else:
                 self.respond(404, {"error": "not_found"})
 
-        def do_POST(self):
+        def bearer(self):
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer ") or not auth.isascii():
-                return self.respond(401, {"error": "unauthorized"})
+                raise Rejected("unauthorized", 401)
+            return auth[7:]
+
+        def routed_identity(self):
+            return bridge.routed_identity(self.bearer(), self.headers.get("X-Bridge-Chat"))
+
+        def mcp(self, body):
+            from .dot_adapter import LEGACY_VERSIONS, MODERN_VERSION
+
+            origin = self.headers.get("Origin")
+            if origin and origin not in ("https://chatgpt.com", "https://chat.openai.com"):
+                raise Rejected("invalid_origin", 403)
+            version = self.headers.get("MCP-Protocol-Version")
+            if version and version not in (*LEGACY_VERSIONS, MODERN_VERSION):
+                raise Rejected("unsupported_protocol_version", 400)
+            if isinstance(body, list) and len(body) > MAX_MCP_BATCH:
+                raise Rejected("invalid_batch", 400)
+            if isinstance(body, list) and body and version != MODERN_VERSION:
+                result = [value for item in body if (value := bridge.dot.rpc(item, protocol_version=version)) is not None]
+                return result or None
+            return bridge.dot.rpc(body, protocol_version=version)
+
+        def do_POST(self):
+            mcp = bool(bridge.dot and self.path.startswith("/mcp/"))
+            routed = bool(bridge.router and self.path == "/v2/requests")
+            try:
+                if mcp:
+                    if not self.path.isascii() or not secrets.compare_digest(self.path, bridge.dot.mcp_path):
+                        raise Rejected("not_found", 404)
+                else:
+                    token = self.bearer()
+                    if routed:
+                        source = bridge.routed_identity(token, self.headers.get("X-Bridge-Chat"))
+            except Rejected as exc:
+                return self.respond(exc.status, {"error": exc.code})
             size = self.headers.get("Content-Length", "")
             if (self.headers.get("Transfer-Encoding") or not size.isascii() or not size.isdecimal()
                     or len(size) > 7 or not 0 < int(size) <= MAX_BODY):
@@ -285,12 +421,17 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
             try:
                 raw = self.rfile.read(int(size))
                 body = json.loads(raw)
-                if len(raw) != int(size) or not isinstance(body, dict):
+                if len(raw) != int(size) or (not mcp and not isinstance(body, dict)):
                     raise Rejected("invalid_body", 400)
-                value = bridge.handle(self.path, auth[7:], body)
+                if mcp:
+                    value = self.mcp(body)
+                elif routed:
+                    value = bridge.routed_request(source, body)
+                else:
+                    value = bridge.handle(self.path, token, body)
             except Rejected as exc:
                 self.respond(exc.status, {"error": exc.code})
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
                 self.respond(400, {"error": "invalid_json"})
             except OSError:
                 self.respond(408, {"error": "request_timeout"})
@@ -298,7 +439,7 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 LOG.exception("bridge_storage_error")
                 self.respond(503, {"error": "storage_unavailable"})
             else:
-                self.respond(200, value)
+                self.respond(202 if mcp and value is None else 200, value)
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -355,6 +496,18 @@ def load(path):
         raise ValueError("invalid_muse_token_sha256")
     if token is not None and (not isinstance(token, str) or len(token) < 40 or not token.isascii()):
         raise ValueError("invalid_muse_token")
+    if {"dot_mcp_key", "grok_send_token_sha256", "dot_callback_dns"} & cfg.keys():
+        mcp_key = cfg.get("dot_mcp_key")
+        grok_digest = cfg.get("grok_send_token_sha256")
+        if not isinstance(mcp_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", mcp_key):
+            raise ValueError("invalid_dot_mcp_key")
+        if not isinstance(grok_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", grok_digest):
+            raise ValueError("invalid_grok_send_token_sha256")
+        muse_digest = digest or hashlib.sha256(token.encode("ascii")).hexdigest()
+        if len({muse_digest, grok_digest, hashlib.sha256(mcp_key.encode("ascii")).hexdigest()}) != 3:
+            raise ValueError("bridge_credentials_must_be_distinct")
+        if cfg.get("dot_callback_dns", "system") not in ("system", "cloudflare"):
+            raise ValueError("invalid_dot_callback_dns")
     command = cfg.get("status_command")
     if command is not None and (not isinstance(command, list) or not command
                                 or any(not isinstance(part, str) or not part for part in command)):
@@ -387,6 +540,17 @@ def main():
         db = Ledger(args.database, cfg["chat"], cfg["bot"], muse_session_id=cfg.get("muse_session_id"))
         db.recover()
         bridge = Bridge(cfg, db, status)
+        if "dot_mcp_key" in cfg:
+            from .dot_adapter import DotAdapter
+            from .dot_events import resolve_openai_callback, signed_post
+
+            dot_key = cfg["dot_mcp_key"]
+            binding = (cfg["chat"], cfg["bot"], hashlib.sha256(dot_key.encode("ascii")).hexdigest())
+            bridge.router = Router(str(args.database) + ".routes", db, bridge.notify, binding=binding,
+                                   grok_view=bridge.view, wait_slots=bridge.routed_waiters)
+            deliver = (partial(signed_post, resolve=resolve_openai_callback)
+                       if cfg.get("dot_callback_dns") == "cloudflare" else signed_post)
+            bridge.dot = DotAdapter(bridge.router, str(args.database) + ".dot", dot_key, deliver=deliver)
         with make_server(bridge, args.port, args.listen, args.proxy_peer) as server:
             bridge.presence = Presence(db.path)
             def stop(signum, frame):
@@ -395,14 +559,19 @@ def main():
                 threading.Thread(target=server.shutdown, daemon=True).start()
             for signum in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(signum, stop)
-            worker = threading.Thread(target=bridge.worker, daemon=True)
-            worker.start()
+            workers = [threading.Thread(target=bridge.worker, daemon=True)]
+            if bridge.router:
+                workers.extend(threading.Thread(target=bridge.route_worker, args=(target,), daemon=True)
+                               for target in ("dot", "grok"))
+            for worker in workers:
+                worker.start()
             LOG.info("bridge_ready port=%s", server.server_port)
             try:
                 server.serve_forever()
             finally:
                 bridge.stop.set()
-                worker.join(timeout=22)
+                for worker in workers:
+                    worker.join(timeout=22)
 
 
 if __name__ == "__main__":
