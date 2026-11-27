@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from urllib.parse import unquote
 
 from .client import APIError, MAX_BODY, config, endpoint, post
 from .ledger import Ledger, Rejected
@@ -63,6 +64,14 @@ request_id 回传，随后结束本次运行。网络故障用 stderr 的原操�
 
 def identifier(value):
     return isinstance(value, str) and ID.fullmatch(value)
+
+
+def decode_chat_header(value):
+    try:
+        return unquote(value, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        # Return empty string so Muse token auth still runs first and non-empty chat binding fails with 403.
+        return ""
 
 
 def valid_text(value):
@@ -380,8 +389,16 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 raise Rejected("unauthorized", 401)
             return auth[7:]
 
+        def chat_header(self):
+            values = self.headers.get_all("X-Bridge-Chat")
+            if not values:
+                return None
+            if len(values) != 1:
+                return ""
+            return decode_chat_header(values[0])
+
         def routed_identity(self):
-            return bridge.routed_identity(self.bearer(), self.headers.get("X-Bridge-Chat"))
+            return bridge.routed_identity(self.bearer(), self.chat_header())
 
         def mcp(self, body):
             from .dot_adapter import LEGACY_VERSIONS, MODERN_VERSION
@@ -409,7 +426,7 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 else:
                     token = self.bearer()
                     if routed:
-                        source = bridge.routed_identity(token, self.headers.get("X-Bridge-Chat"))
+                        source = bridge.routed_identity(token, self.chat_header())
             except Rejected as exc:
                 return self.respond(exc.status, {"error": exc.code})
             size = self.headers.get("Content-Length", "")

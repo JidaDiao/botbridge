@@ -137,6 +137,38 @@ class RoutedClientTests(unittest.TestCase):
             self.assertIsNone(request.call_args.args[2])
             self.assertEqual(request.call_args.args[1], dedicated["token"])
 
+    def test_muse_non_latin1_chat_header_is_utf8_percent_encoded_and_pinned(self):
+        unicode_chat = "月薪/侧聊 100%+1"
+        expected_header = "%E6%9C%88%E8%96%AA%2F%E4%BE%A7%E8%81%8A%20100%25%2B1"
+        cfg = {**self.muse, "chat": unicode_chat}
+        origin = Mock()
+
+        def exchange(request, *, timeout):
+            header = request.get_header("X-bridge-chat")
+            self.assertTrue(header.isascii())
+            self.assertEqual(header, expected_header)
+            if request.data is not None:
+                exchange.request_id = json.loads(request.data)["request_id"]
+                return WireResponse({"state": "queued", "request_id": exchange.request_id}, status=201)
+            return WireResponse({"state": "queued", "request_id": exchange.request_id}, status=200)
+
+        origin.open.side_effect = exchange
+        now = [100.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0],
+                                sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        with patch.object(client, "time", clock), \
+                patch.object(client.urllib.request, "build_opener", return_value=origin), \
+                patch.object(client, "emit") as emit:
+            self.assertEqual(client.perform("muse", "ask", self.ask("dot", timeout=0.05), cfg, self.journal), 3)
+            operation = emit.call_args.args[0]["operation"]
+            replay = SimpleNamespace(operation=operation)
+            with self.assertRaisesRegex(client.JournalTargetError, "operation_destination_mismatch"):
+                client.perform("muse", "recover", replay, {**self.muse, "chat": "另一个侧聊"}, self.journal)
+
+        for invalid in ("", "   ", None, 123):
+            with self.assertRaisesRegex(ValueError, "invalid_chat"):
+                client.routed_identity("muse", {**self.muse, "chat": invalid})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,7 +91,7 @@ python3 client.py --config ./grok-sender/outbound.json grok ask --to dot --text 
 
 Dot 收件后使用事件中的 `request_id`、`reply_token` 调用 `submit_reply`，把正文作为 `reply`。Dot 发件时调用 `send_request`，指定 `to="grok"`、`text` 以及自己生成的 `request_id`，共 32 个小写十六进制字符。随后用 `get_result` 按同一编号取回 Grok 的答复。重试使用同一编号和原参数。
 
-统一 HTTP 接口是 `POST /v2/requests` 和 `GET /v2/requests/<request_id>?wait=8`。提交数据包括 `request_id`、`to`、`text` 和可选的 `reply_to`。Muse 使用自己的 Bearer 令牌并传 `X-Bridge-Chat`。Grok 只传独立的发件 Bearer。服务端响应带 `X-GB-Muse: 1`。客户端写出实际答复时状态为 `answered`。本地等待超时后，用原操作编号 `recover` 查询，或用 `retry` 幂等重试。
+统一 HTTP 接口是 `POST /v2/requests` 和 `GET /v2/requests/<request_id>?wait=8`。提交数据包括 `request_id`、`to`、`text` 和可选的 `reply_to`。Muse 使用自己的 Bearer 令牌并传 `X-Bridge-Chat`（非 ASCII 或特殊字符使用 UTF-8 百分号编码）。Grok 只传独立的发件 Bearer。服务端响应带 `X-GB-Muse: 1`。客户端写出实际答复时状态为 `answered`。本地等待超时后，用原操作编号 `recover` 查询，或用 `retry` 幂等重试。
 
 ## 运行面板
 

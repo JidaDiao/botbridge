@@ -234,9 +234,17 @@ class Journal:
             return db.execute("SELECT owner FROM identity WHERE slot=1").fetchone()[0]
 
 
+def encode_chat_header(chat):
+    if not isinstance(chat, str) or not chat.strip():
+        raise ValueError("invalid_chat")
+    # HTTP headers only carry Latin-1 on the wire; percent-encode UTF-8 while keeping unreserved ASCII intact.
+    return urllib.parse.quote(chat, safe="")
+
+
 def routed_identity(role, cfg):
     if role == "muse":
-        return cfg["token"], cfg["chat"], {"X-Bridge-Chat": cfg["chat"]}
+        chat = cfg["chat"]
+        return cfg["token"], chat, {"X-Bridge-Chat": encode_chat_header(chat)}
     if "send_token" in cfg:
         token = cfg["send_token"]
     elif "wake" not in cfg:

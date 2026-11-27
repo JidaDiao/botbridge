@@ -8,11 +8,13 @@ from pathlib import Path
 import secrets
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from gb_muse import client
 from gb_muse.dot_adapter import DotAdapter
 from gb_muse.ledger import Ledger, Rejected
 from gb_muse.router import Router
@@ -40,15 +42,18 @@ class MemoryServer:
         self.handler = handler
 
     def request(self, method, path, headers, body):
-        headers = {"Host": "bridge.example.com", **headers}
+        items = list(headers.items()) if isinstance(headers, dict) else list(headers)
+        if not any(key.lower() == "host" for key, _ in items):
+            items.insert(0, ("Host", "bridge.example.com"))
         if body is None:
             raw_body = b""
         else:
             raw_body = json.dumps(body).encode()
-            headers.setdefault("Content-Type", "application/json")
-            headers["Content-Length"] = str(len(raw_body))
-        header_lines = [f"{method} {path} HTTP/1.0", *(f"{key}: {value}" for key, value in headers.items())]
-        incoming = MemorySocket(("\r\n".join(header_lines) + "\r\n\r\n").encode() + raw_body)
+            if not any(key.lower() == "content-type" for key, _ in items):
+                items.append(("Content-Type", "application/json"))
+            items.append(("Content-Length", str(len(raw_body))))
+        header_lines = [f"{method} {path} HTTP/1.0", *(f"{key}: {value}" for key, value in items)]
+        incoming = MemorySocket(("\r\n".join(header_lines) + "\r\n\r\n").encode("latin-1") + raw_body)
         self.handler(incoming, ("127.0.0.1", 41000), self)
         response = HTTPResponse(MemorySocket(incoming.written.getvalue()))
         response.begin()
@@ -657,6 +662,79 @@ class RoutedIntegrationTests(unittest.TestCase):
         self.assertTrue("error" in prohibited or prohibited["result"].get("isError"))
         status, _ = self.http("POST", "/mcp/wrong", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         self.assertIn(status, (401, 404))
+
+    def test_unicode_chat_header_round_trips_and_rejects_malformed_or_duplicate_headers(self):
+        unicode_chat = "月薪/侧聊 100%+1"
+        encoded_chat = client.encode_chat_header(unicode_chat)
+        self.assertTrue(encoded_chat.isascii())
+        cfg = {**self.configuration, "chat": unicode_chat}
+        ledger = Ledger(self.directory / "unicode-legacy.sqlite3", cfg["chat"], cfg["bot"], now=self.now)
+        bridge = Bridge(cfg, ledger)
+        router = Router(self.directory / "unicode-routes.sqlite3", ledger, bridge.notify, now=self.now,
+                        wait_slots=bridge.routed_waiters)
+        dot = DotAdapter(router, self.directory / "unicode-dot.sqlite3", self.mcp_key,
+                         deliver=self.deliver, now=self.now)
+        bridge.router = router
+        bridge.dot = dot
+
+        with patch("gb_muse.server.ThreadingHTTPServer", MemoryServer):
+            memory = make_server(bridge, 0)
+        payload = {"request_id": identifier(), "to": "dot", "text": "中文聊天请求"}
+        auth_ok = ("Authorization", "Bearer " + self.muse_token)
+        auth_bad = ("Authorization", "Bearer " + "x" * 48)
+
+        # Invalid percent-encoding or duplicate headers must still authenticate the token first (401 before 403).
+        status, error = memory.request("POST", "/v2/requests", [auth_bad, ("X-Bridge-Chat", "%E6%9C")], payload)
+        self.assertEqual((status, error["error"]), (401, "unauthorized"))
+        status, error = memory.request("POST", "/v2/requests", [auth_ok, ("X-Bridge-Chat", "%E6%9C")], payload)
+        self.assertEqual((status, error["error"]), (403, "wrong_chat"))
+        status, error = memory.request("POST", "/v2/requests", [auth_bad, ("X-Bridge-Chat", encoded_chat),
+                                                                ("X-Bridge-Chat", encoded_chat)], payload)
+        self.assertEqual((status, error["error"]), (401, "unauthorized"))
+        status, error = memory.request("POST", "/v2/requests", [auth_ok, ("X-Bridge-Chat", encoded_chat),
+                                                                ("X-Bridge-Chat", encoded_chat)], payload)
+        self.assertEqual((status, error["error"]), (403, "wrong_chat"))
+        status, error = memory.request("POST", "/v2/requests",
+                                       [auth_ok, ("X-Bridge-Chat", client.encode_chat_header("其他侧聊"))], payload)
+        self.assertEqual((status, error["error"]), (403, "wrong_chat"))
+
+        status, health = memory.request("GET", "/v2/health", [auth_ok, ("X-Bridge-Chat", encoded_chat)], None)
+        self.assertEqual((status, health["state"]), (200, "ready"))
+
+        # Verify real http.client -> ThreadingHTTPServer round-trip does not hit Latin-1 header encoding errors.
+        with make_server(bridge, 0) as server:
+            serving = Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            try:
+                muse_cfg = {"base": f"http://127.0.0.1:{server.server_port}", "allow_local": True,
+                            "chat": unicode_chat, "token": self.muse_token}
+                journal = client.Journal(self.directory / "unicode-client.sqlite3")
+                outputs = []
+
+                def answer_when_queued():
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        job = router.claim_dot()
+                        if job is not None:
+                            router.dot_delivery(job["request_id"], "accepted")
+                            router.answer_dot(job["request_id"], job["reply_token"], "中文侧聊回执成功")
+                            return
+                        time.sleep(0.01)
+
+                responder = Thread(target=answer_when_queued, daemon=True)
+                responder.start()
+                ask_args = SimpleNamespace(to="dot", text="验证非 Latin-1 聊天头", reply_to=None, timeout=5)
+                with patch.object(client, "emit", side_effect=lambda data, stream=None: outputs.append((stream, data))):
+                    code = client.perform("muse", "ask", ask_args, muse_cfg, journal)
+                responder.join(timeout=2)
+                self.assertEqual(code, 0)
+                stdout_results = [data for stream, data in outputs if stream is None]
+                self.assertEqual(stdout_results[-1]["state"], "answered")
+                self.assertEqual(stdout_results[-1]["reply"], "中文侧聊回执成功")
+                self.assertEqual(journal.incomplete(), [])
+            finally:
+                server.shutdown()
+                serving.join(timeout=2)
 
 
 if __name__ == "__main__":
