@@ -1,8 +1,8 @@
-# Muse2Grok
+# Botbridge
 
-让 Muse 把任务交给 Grok Bot，并在原聊天里收到答复。
+让 Muse、Grok Bot 和 Dot 互相委托，并在原调用里收到答复。
 
-Muse2Grok 是一个自托管的 Python 桥接服务。Muse 通过命令行提交委托，Grok Bot 由 Webhook 唤醒，通过 Helper 领取请求并回传答复、补充问题或收件确认。
+Botbridge 是一个自托管的 Python 桥接服务。Muse 通过命令行提交委托，Grok Bot 由 Webhook 唤醒，通过 Helper 领取请求并回传答复、补充问题或收件确认。
 
 - 一次部署绑定一个逻辑 Muse 聊天和一个 Grok Bot。同一聊天可同时提交多项委托，Bot 忙时可以继续领取追加请求。
 - 请求、答复和确认写入 SQLite。客户端记录操作编号，用于断线重试及恢复已保存的答复。
@@ -13,8 +13,8 @@ Muse2Grok 是一个自托管的 Python 桥接服务。Muse 通过命令行提交
 需要 Python 3.10 或更新版本，以及 macOS 或 Linux。运行时只使用 Python 标准库。以下测试使用本地 Webhook 替身，可在没有 Muse 和 Grok 账号的环境中运行。
 
 ```sh
-git clone https://github.com/JidaDiao/muse2grok.git
-cd muse2grok
+git clone https://github.com/JidaDiao/botbridge.git
+cd botbridge
 python3 -m unittest discover -s tests -v
 ```
 
