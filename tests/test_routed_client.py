@@ -288,6 +288,64 @@ class RoutedClientTests(unittest.TestCase):
         self.assertIn("--to grok", emit.call_args.args[0]["message"])
         self.assertEqual(self.journal.incomplete(), [])
 
+    def test_cli_surfaces_clear_diagnostics_for_grok_outbound_misconfiguration_without_leaking_secrets(self):
+        import os
+
+        directory = Path(self.journal.path).parent
+        secret_token = "super-secret-helper-token-value"
+        helper_cfg = directory / "grok-helper.json"
+        helper_cfg.write_text(json.dumps({
+            "base": self.base, "wake": "a" * 32, "token": secret_token,
+        }), encoding="utf-8")
+        os.chmod(helper_cfg, 0o600)
+
+        # 1. Using wake helper config for `grok ask` reports explicit sentinel code and guidance.
+        with patch.object(client.sys, "argv", [
+            "client.py", "--config", str(helper_cfg), "grok", "ask", "--to", "muse", "--text", "hi",
+        ]), patch.object(client, "emit") as emit:
+            self.assertEqual(client.main(), 1)
+        output = emit.call_args.args[0]
+        self.assertEqual(output["state"], "local_error")
+        self.assertEqual(output["error"], "outbound_grok_token_required")
+        self.assertIn("grok-outbound.json", output["message"])
+        self.assertNotIn(secret_token, json.dumps(output, ensure_ascii=False))
+
+        # 2. Loose permissions report explicit 0600 error code.
+        os.chmod(helper_cfg, 0o644)
+        with patch.object(client.sys, "argv", [
+            "client.py", "--config", str(helper_cfg), "grok", "ask", "--to", "dot", "--text", "hi",
+        ]), patch.object(client, "emit") as emit:
+            self.assertEqual(client.main(), 1)
+        output_perm = emit.call_args.args[0]
+        self.assertEqual(output_perm["error"], "config_permissions_must_be_0600")
+        self.assertIn("0600", output_perm["message"])
+
+        # 3. Malformed JSON does not leak raw config contents in local_error.
+        bad_json = directory / "bad.json"
+        bad_json.write_text('{"token": "raw-secret-never-leak"', encoding="utf-8")
+        os.chmod(bad_json, 0o600)
+        with patch.object(client.sys, "argv", [
+            "client.py", "--config", str(bad_json), "grok", "ask", "--to", "dot", "--text", "hi",
+        ]), patch.object(client, "emit") as emit:
+            self.assertEqual(client.main(), 1)
+        output_bad = emit.call_args.args[0]
+        self.assertEqual(output_bad, {"state": "local_error", "error": "JSONDecodeError"})
+        self.assertNotIn("raw-secret-never-leak", json.dumps(output_bad))
+
+        # 4. Routed 403 route_not_allowed and 401 unauthorized return actionable messages.
+        outbound = {"base": self.base, "token": "fixture-grok-send-token"}
+        for status_code, err_code, snippet in (
+            (403, "route_not_allowed", "Muse Gadget"),
+            (401, "unauthorized", "令牌"),
+        ):
+            with patch.object(client, "request_json",
+                              side_effect=client.APIError(err_code, status_code, bridge_response=True)), \
+                    patch.object(client, "emit") as emit:
+                self.assertEqual(client.perform("grok", "ask", self.ask("muse"), outbound, self.journal), 1)
+            payload = emit.call_args.args[0]
+            self.assertEqual((payload["state"], payload["error"]), ("request_rejected", err_code))
+            self.assertIn(snippet, payload["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

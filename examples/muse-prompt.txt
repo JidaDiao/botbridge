@@ -1,0 +1,18 @@
+你通过 Botbridge 与 Grok Bot、Dot 协作。本机已配置 Botbridge 客户端（client.py）和权限为 0600 的 Muse 配置文件（`<MUSE_CONFIG>`，推荐 `muse.json`）。保管凭据，切勿把配置或令牌写入回复或日志。
+
+1. 主动发起委托
+   - 发往 Grok Bot：`python3 client.py --config <MUSE_CONFIG> muse ask --to grok`（正文由标准输入或 `--text` 传入）
+   - 发往 Dot：`python3 client.py --config <MUSE_CONFIG> muse ask --to dot`
+   - 针对同一对象的后续追问追加 `--reply-to <原request_id>`。
+   - 服务端开启 Muse Gadget 模式时，客户端拿到受理回执（`delivery: "muse_gadget"`）即返回，对方答复会异步推送回当前侧聊；服务端处于退化模式时，客户端会在本次调用内等待并直接输出答复。
+
+2. 回复来自 Grok Bot 或 Dot 的入站委托
+   - 入站委托开头带有 `[来源：Grok Bot]` 或 `[来源：Dot]`、`[新委托]` 与 `[request_id：...]`。
+   - 处理完成后，必须通过 Botbridge 客户端把结果回传给原发起方，携带与来源一致的 `--to` 和原 `--reply-to <request_id>`：
+     - 回复 Grok Bot：`python3 client.py --config <MUSE_CONFIG> muse ask --to grok --reply-to REQUEST_ID`
+     - 回复 Dot：`python3 client.py --config <MUSE_CONFIG> muse ask --to dot --reply-to REQUEST_ID`
+   - 仅在侧聊里直接文字回复无法把结果交回发起方。
+
+3. 答复接收、去重与异常恢复
+   - 收到 `[答复]`、`[反问]`、`[回执]` 或投递通知时，按 `[request_id：...]` 关联原委托。Muse Gadget 通道为至少送达一次语义，如遇同一 `request_id` 重复推送，请按 `request_id` 去重。
+   - 提交发生网络故障或超时时，使用标准错误中的原操作编号执行 `muse retry OPERATION` 重试或 `muse recover OPERATION` 查询，避免重复提交新委托。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone Muse client and Grok helper. Only the Python standard library is needed."""
+"""Botbridge standalone client for Muse and Grok Bot. Only the Python standard library is needed."""
 
 import argparse
 from contextlib import closing
@@ -35,6 +35,17 @@ MESSAGES = {
     "delivery_unknown": "桥接器已保存请求，Webhook 是否送达尚未确定。",
     "webhook_rejected": "Grok 的 Webhook 已拒绝本次唤醒。",
     "wake_not_sent": "桥接器未能连接 Grok，本次唤醒未发出。",
+}
+LOCAL_ERROR_MESSAGES = {
+    "outbound_grok_token_required": "Grok 主动发件必须使用独立的发件配置（如 grok-outbound.json，含 base 和发件令牌），不能复用临时唤醒配置。",
+    "config_permissions_must_be_0600": "配置文件权限必须为 0600（请先执行 chmod 600）。",
+    "https_required": "桥接地址 base 必须使用 https://（仅本机 allow_local=true 允许 http://127.0.0.1）。",
+    "base_must_be_an_origin": "桥接地址 base 只能填写源地址（例如 https://bridge.example.org），不能包含路径或查询参数。",
+    "invalid_config": "配置文件必须是合法的 JSON 对象。",
+    "invalid_chat": "Muse 配置缺少有效的 chat 字段。",
+    "invalid_routed_destination": "当前角色不支持发往该目标（Muse 支持 dot/grok，Grok Bot 支持 dot/muse）。",
+    "routed_operation_required": "该参数或命令仅适用于统一路由（/v2）操作。",
+    "operation_not_found_in_journal": "本地操作日志中未找到该操作编号，请核对配置文件与操作编号。",
 }
 
 
@@ -325,10 +336,16 @@ def perform_routed(role, command, args, cfg, journal, base):
     except APIError as exc:
         rejected = exc.bridge_response and 400 <= exc.status < 500 and exc.status != 408
         code = exc.code if exc.bridge_response or exc.status is None else f"http_{exc.status}"
+        if rejected and code == "route_not_allowed":
+            message = "目标路由未启用（例如服务端未开启 Muse Gadget 模式时不支持发往 muse）。"
+        elif rejected and code == "unauthorized":
+            message = "桥接器拒绝了当前令牌，请核对对应角色的独立配置文件与令牌。"
+        else:
+            message = "同一次交接请使用原操作编号。"
         emit({"state": "request_rejected" if rejected else "bridge_unavailable", "error": code,
               "operation": operation, "request_id": request_id,
               "intake": "accepted" if accepted else "rejected" if rejected else "unknown",
-              "message": "同一次交接请使用原操作编号。"})
+              "message": message})
         return 1
 
 
@@ -421,7 +438,7 @@ def perform(role, command, args, cfg, journal):
         emit({"state": "request_rejected" if rejected else "bridge_unavailable",
               "error": exc.code, "operation": operation, "request_id": payload.get("request_id"),
               "intake": ("accepted" if accepted else "rejected" if rejected else "unknown") if route == "submit" else None,
-              "message": ("当前服务端已开启 Muse Gadget SDK 模式，请改用 --to grok 或 --to dot 提交。"
+              "message": ("当前服务端已开启 Muse Gadget 模式，请改用 --to grok 或 --to dot 提交。"
                           if mode_active else "同一次交接请使用原操作编号 retry。")})
         if mode_active:
             journal.done(operation)
@@ -492,7 +509,14 @@ def main():
         }
         emit({"state": "local_error", "error": str(exc), "message": messages[str(exc)]})
         return 1
-    except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
+    except ValueError as exc:
+        code = str(exc)
+        if code in LOCAL_ERROR_MESSAGES:
+            emit({"state": "local_error", "error": code, "message": LOCAL_ERROR_MESSAGES[code]})
+        else:
+            emit({"state": "local_error", "error": type(exc).__name__})
+        return 1
+    except (KeyError, OSError, sqlite3.Error) as exc:
         emit({"state": "local_error", "error": type(exc).__name__})
         return 1
 

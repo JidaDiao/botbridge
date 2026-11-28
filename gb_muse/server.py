@@ -42,12 +42,12 @@ FIELDS = {
     ("grok", "answer"): ({"request_id", "result_id", "kind", "text"}, {"reuses"}),
 }
 WAKE_INSTRUCTIONS = """来自已绑定的 Muse 聊天。只在 Grok 侧处理。
-从 bridge_base + /client.py 下载 helper，运行前核对 SHA-256 等于 helper_sha256。
-为本次唤醒建立独立临时目录，用 0600 权限保存名为 grok.json 的 JSON 配置，字段
+从 bridge_base + /client.py 下载 Botbridge 客户端，运行前核对 SHA-256 等于 helper_sha256。
+为本次唤醒建立独立临时目录，用 0600 权限保存名为 grok-helper.json 的收件配置，字段
 base=bridge_base、wake=wake_id、token=helper_token。请勿在聊天输出凭据。
-运行 python3 client.py --config grok.json grok wait 领取。本次首条正文同时附在
-WebHook 的 first_message.text，领取响应是执行依据。领取成功后，每条独立委托按
-request_id 回传，正文用 stdin：python3 client.py --config grok.json grok answer REQUEST_ID。
+运行 python3 client.py --config grok-helper.json grok wait 领取。本次首条正文同时附在
+Webhook 的 first_message.text，领取响应是执行依据。领取成功后，每条独立委托按
+request_id 回传，正文用 stdin：python3 client.py --config grok-helper.json grok answer REQUEST_ID。
 需要补参数立即用 --kind question；仅转告用 --kind receipt 回「收到」。纯进度不调用
 answer。不同请求可按完成顺序分别回填，综合答复只选一个相关 request_id 提交一次。
 把耗时工作交给 Grok 原生后台任务或后台命令，让本次运行继续取件。启动后台工作后，
@@ -125,6 +125,31 @@ class Bridge:
             return {}
         return result if isinstance(result, dict) else {}
 
+    def wake_instructions(self):
+        if not self.router:
+            return WAKE_INSTRUCTIONS
+        # Any routed Helper run can subsequently pull requests from both Muse and Dot,
+        # so always use source-agnostic wording and advertise enabled outbound targets.
+        base = WAKE_INSTRUCTIONS.replace(
+            "来自已绑定的 Muse 聊天。",
+            "这是 Botbridge 转来的委托，以取件消息中的 source（muse 或 dot）为准。",
+            1,
+        )
+        targets = sorted(self.router.allowed_targets("grok"))
+        if not targets:
+            return base
+        target_names = "、".join({"dot": "Dot", "muse": "Muse"}.get(target, target) for target in targets)
+        target_flags = " 或 ".join(f"--to {target}" for target in targets)
+        return (
+            f"{base}\n"
+            f"主动发件：如需主动向 {target_names} 发起新委托，直接复用同一个已校验的 client.py，"
+            f"但必须改用本机预先配置好的独立发件配置（grok-outbound.json，权限 0600，切勿使用"
+            f"本次临时唤醒配置 grok-helper.json）："
+            f"python3 client.py --config <grok-outbound.json路径> grok ask {target_flags}"
+            f"（正文通过 --text 或 stdin 传入；超时或断线用同配置和原操作编号执行 grok recover / grok retry）。"
+            f"若当前运行环境未预置 grok-outbound.json，直接说明缺少 Grok 发件配置，切勿尝试直连未授权接口或输出凭据。"
+        )
+
     def dispatch(self, run):
         payload = {
             "event": "gb_muse_request",
@@ -133,14 +158,11 @@ class Bridge:
             "bridge_base": self.cfg["public_base"],
             "helper_sha256": hashlib.sha256(self.script).hexdigest(),
             "first_message": {"request_id": run["request_id"], "text": run["body"], "reply_to": run["reply_to"]},
-            "instructions": WAKE_INSTRUCTIONS,
+            "instructions": self.wake_instructions(),
         }
         source = self.grok_sources([run["request_id"]]).get(run["request_id"])
         if source:
             payload["first_message"]["source"] = source
-        if source == "dot":
-            payload["instructions"] = WAKE_INSTRUCTIONS.replace(
-                "来自已绑定的 Muse 聊天。", "这是桥接器转来的委托，以取件消息中的来源为准。", 1)
         try:
             response = post(self.cfg["webhook_url"], self.cfg["webhook_key"], payload)
         except APIError as exc:

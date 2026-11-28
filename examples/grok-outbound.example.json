@@ -1,0 +1,4 @@
+{
+  "base": "https://bridge.example.org",
+  "token": "REPLACE_WITH_GENERATED_GROK_SEND_TOKEN"
+}

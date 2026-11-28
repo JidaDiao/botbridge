@@ -9,6 +9,8 @@ __pycache__/
 bridge.json
 muse.json
 grok.json
+grok-helper.json
+grok-outbound.json
 *.sqlite*
 *.db
 *.db-*

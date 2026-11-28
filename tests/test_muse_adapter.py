@@ -645,6 +645,53 @@ class SixWayMuseGadgetIntegrationTests(unittest.TestCase):
         status, exp_state = self.http("GET", f"/v2/requests/{req_exp}", role="grok")
         self.assertEqual((status, exp_state["state"]), (200, "expired"))
 
+    def test_wake_instructions_adapt_to_legacy_four_way_and_six_way_modes(self):
+        # 1. Six-way mode (muse_gadget enabled): source-agnostic and advertises both --to dot and --to muse.
+        self.http("POST", "/v2/requests", {"request_id": identifier(), "to": "grok", "text": "六向测试"}, role="muse")
+        self.router.dispatch_grok()
+        run6 = self.ledger.next_wake()
+        with patch("gb_muse.server.post", return_value={"runUuid": "r6"}) as post6:
+            self.bridge.dispatch(run6)
+        payload6 = post6.call_args.args[2]
+        self.assertEqual(payload6["first_message"]["source"], "muse")
+        self.assertIn("source（muse 或 dot）", payload6["instructions"])
+        self.assertIn("grok-helper.json", payload6["instructions"])
+        self.assertIn("grok-outbound.json", payload6["instructions"])
+        self.assertIn("--to dot", payload6["instructions"])
+        self.assertIn("--to muse", payload6["instructions"])
+        serialized6 = json.dumps(payload6, ensure_ascii=False)
+        self.assertNotIn(self.grok_token, serialized6)
+        self.assertNotIn(self.muse_token, serialized6)
+
+        # 2. Four-way degraded mode (muse_gadget disabled): advertises --to dot only, never --to muse.
+        self.open_bridge(muse_enabled=False)
+        self.ledger.settle_run(run6["id"], {"wake_id": run6["id"], "platform_id": "r6",
+                                            "observed_at": self.timestamp, "grok": "exited"})
+        self.http("POST", "/v2/requests", {"request_id": identifier(), "to": "grok", "text": "四向测试"}, role="muse")
+        self.router.dispatch_grok()
+        run4 = self.ledger.next_wake()
+        with patch("gb_muse.server.post", return_value={"runUuid": "r4"}) as post4:
+            self.bridge.dispatch(run4)
+        payload4 = post4.call_args.args[2]
+        self.assertIn("source（muse 或 dot）", payload4["instructions"])
+        self.assertIn("grok-outbound.json", payload4["instructions"])
+        self.assertIn("--to dot", payload4["instructions"])
+        self.assertNotIn("--to muse", payload4["instructions"])
+
+        # 3. Legacy two-way mode (no router): Muse-only wording without grok ask instructions.
+        legacy_ledger = Ledger(self.directory / "two-way.sqlite3", self.configuration["chat"],
+                               self.configuration["bot"], now=self.now)
+        legacy_bridge = Bridge(self.configuration, legacy_ledger)
+        legacy_ledger.submit(identifier(), "纯双端测试", None)
+        run2 = legacy_ledger.next_wake()
+        with patch("gb_muse.server.post", return_value={"runUuid": "r2"}) as post2:
+            legacy_bridge.dispatch(run2)
+        payload2 = post2.call_args.args[2]
+        self.assertIn("来自已绑定的 Muse 聊天", payload2["instructions"])
+        self.assertIn("grok-helper.json", payload2["instructions"])
+        self.assertNotIn("grok-outbound.json", payload2["instructions"])
+        self.assertNotIn("grok ask", payload2["instructions"])
+
 
 if __name__ == "__main__":
     unittest.main()

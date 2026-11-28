@@ -44,13 +44,13 @@ python3 -m gb_muse.server --config bridge.json --database ./bridge.sqlite3
 
 ### 2. 配置 Grok Bot
 
-把 [Grok Bot 提示词模板](examples/grok-bot-prompt.txt) 的全文复制到 Bot 的长期指令中。将上一步配置的入站 Webhook 用于唤醒该 Bot。
+把 [Grok Bot 提示词模板](examples/grok-bot-prompt.txt) 的内容复制到 Bot 的长期指令中（若启用统一路由，请将其中的 `<GROK_OUTBOUND_CONFIG>` 替换为本机实际发件配置路径）。将上一步配置的入站 Webhook 用于唤醒该 Bot。
 
-Bot 收到 `gb_muse_request` 时按载荷中的 `instructions` 启动 Helper。桥接器在每次唤醒中提供 `bridge_base`、脚本 SHA-256 和本次唤醒凭据。Bot 校验脚本后，通过 Helper 领取委托并逐条回传结果。
+Bot 收到 `gb_muse_request` 时按载荷中的 `instructions` 启动 Botbridge 客户端（`client.py`）。桥接器在每次唤醒中提供 `bridge_base`、脚本 SHA-256 和本次唤醒凭据。Bot 校验脚本后，在临时目录写入 `0600` 权限的 `grok-helper.json`，领取委托并逐条回传结果。
 
 ### 3. 从 Muse 发出委托
 
-把 [客户端脚本](gb_muse/client.py) 和配置放在绑定的 Muse 聊天能访问的位置。将实际委托正文通过标准输入交给脚本。
+把 [客户端脚本](gb_muse/client.py) 和配置放在绑定的 Muse 聊天能访问的位置，并参考 [Muse 提示词模板](examples/muse-prompt.txt) 配置侧聊指令。将实际委托正文通过标准输入交给脚本。
 
 ```sh
 printf '%s\n' '请列出这个方案中还需确认的三项条件。' |
@@ -68,12 +68,12 @@ printf '%s\n' '请列出这个方案中还需确认的三项条件。' |
 
 ## 可选的 Muse、Grok Bot 和 Dot 统一路由
 
-启用后支持三方统一路由。默认（未开启 Muse Gadget SDK 退化模式）支持四条路径：Muse 可以发给 Grok Bot 或 Dot，Grok Bot 可以发给 Dot，Dot 可以发给 Grok Bot，回包回到原调用。开启 Muse Gadget SDK 主模式后，补齐 `Grok Bot → Muse` 与 `Dot → Muse` 实现六向全双工，并且所有发往 Muse 的入站委托与异步回包统一经本地 Unix Socket 推送到绑定的 Muse 侧聊；Muse 信使提交受理即返回，与退化同步轮询模式严格互斥。
+启用后支持三方统一路由。默认（未开启 Muse Gadget 退化模式）支持四条路径：Muse 可以发给 Grok Bot 或 Dot，Grok Bot 可以发给 Dot，Dot 可以发给 Grok Bot，回包回到原调用。开启 Muse Gadget 主模式后，补齐 `Grok Bot → Muse` 与 `Dot → Muse` 实现六向全双工，并且所有发往 Muse 的入站委托与异步回包统一经本地 Unix Socket 推送到绑定的 Muse 侧聊；Muse 客户端提交受理即返回，与退化同步轮询模式严格互斥。
 
 ### 启用和部署
 
-1. 保留原桥接配置，再加入两个字段。为 `dot_mcp_key` 生成 32–128 字符的随机 URL-safe 密钥。另生成一枚独立的 Grok 发件令牌，将它的 SHA-256 十六进制值保存为 `grok_send_token_sha256`。两枚密钥可用 `secrets.token_urlsafe(32)` 分别生成。原始 Grok 发件令牌只存于 Grok 发件配置。Muse、Grok 发件、Dot MCP 和现有 Grok Webhook 凭据各自保管。
-2. 如需启用 **Muse Gadget SDK 主模式**（六向全双工），在服务端配置中新增 `muse_gadget`：
+1. 保留原桥接配置，再加入两个字段。为 `dot_mcp_key` 生成 32–128 字符的随机 URL-safe 密钥。另生成一枚独立的 Grok 发件令牌，将它的 SHA-256 十六进制值保存为 `grok_send_token_sha256`。两枚密钥可用 `secrets.token_urlsafe(32)` 分别生成。原始 Grok 发件令牌只存于 Grok 主动发件配置（参考 [Grok 发件配置样例](examples/grok-outbound.example.json)）。Muse、Grok 主动发件、Dot MCP 和现有 Grok Webhook 凭据各自保管。
+2. 如需启用 **Muse Gadget 主模式**（六向全双工），在服务端配置中新增 `muse_gadget`：
    ```json
    "muse_gadget": {
      "enabled": true,
@@ -81,23 +81,24 @@ printf '%s\n' '请列出这个方案中还需确认的三项条件。' |
      "socket": "/run/musegadget/musegadget.sock"
    }
    ```
-   其中 `socket` 可省略（默认 `/run/musegadget/musegadget.sock`）。将 `enabled` 设为 `false` 即可无缝切回退化同步回包模式。开启 SDK 主模式后，Muse 侧必须显式传 `--to grok` 或 `--to dot`（旧版无 `--to` 的 `/v1/muse/submit` 会返回 `409 muse_gadget_mode_active` 以确保严格互斥）；已送达的异步委托不设 10 分钟答复关单限制，对方晚到回复照常送达；仅在 SDK 推送终态失败时，`recover` 可兜底取回已保存答复。`musegadget.sock` 为至少送达一次语义（超时或重启可能导致重发），Muse 侧应按 `[request_id：...]` 去重。
+   其中 `socket` 可省略（默认 `/run/musegadget/musegadget.sock`）。将 `enabled` 设为 `false` 即可无缝切回退化同步回包模式。开启 Muse Gadget 主模式后，Muse 侧必须显式传 `--to grok` 或 `--to dot`（旧版无 `--to` 的 `/v1/muse/submit` 会返回 `409 muse_gadget_mode_active` 以确保严格互斥）；已送达的异步委托不设 10 分钟答复关单限制，对方晚到回复照常送达；仅在推送终态失败时，`recover` 可兜底取回已保存答复。`musegadget.sock` 为至少送达一次语义（超时或重启可能导致重发），Muse 侧应按 `[request_id：...]` 去重。
 3. 继续由现有的 `gb-muse.service` 启动 `python3 -m gb_muse.server`，使用原来的 `--database`。启用时会在同目录创建追加 `.routes` 和 `.dot` 后缀的 SQLite 文件，分别保存委托和 Dot 订阅。把它们和原账本一起备份，限制配置与日志的访问权限。路由账本绑定当前 Muse 聊天、Grok Bot 和 Dot 密钥，更换绑定需要先处理旧委托并另行迁移或启用新账本。
 4. 为 `public_base` 和各端 `base` 使用同一固定 HTTPS 源地址。反向代理继续转发原路径、新增的 `/v2/`、`/mcp/` 和查询参数，保留 `Authorization`、`X-Bridge-Chat`、`Origin` 和 `MCP-Protocol-Version` 请求头。保持上文的长轮询超时设置，并从代理访问日志和监控中排除带密钥的 MCP 路径。
-5. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，订阅 `bridge.request.created`。桥接器验证签名回调的挑战后才启用单个订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的 `subscribed`/`expires_at` 以及 `muse_gadget` 连通状态与投递队列。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托在有效期内等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` 表示订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
+5. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，订阅 `bridge.request.created`，并参考 [Dot 提示词模板](examples/dot-prompt.txt) 配置指令。桥接器验证签名回调的挑战后才启用单个订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的 `subscribed`/`expires_at` 以及 `muse_gadget` 连通状态与投递队列。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托在有效期内等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` 表示订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
+6. 在 Grok Bot 运行环境中预置独立的 `0600` 权限发件配置 `grok-outbound.json`（复制自 [examples/grok-outbound.example.json](examples/grok-outbound.example.json)，推荐路径 `~/.config/botbridge/grok-outbound.json`），填入 `base` 与原始 Grok 发件令牌 `token`，并确认 Grok Bot 获准运行 `python3 client.py`。随后把该实际路径填入 [Grok Bot 提示词模板](examples/grok-bot-prompt.txt) 并更新到 Grok Bot 长期指令中。这样即使通过 Webhook + Helper 唤醒，Grok Bot 也能直接用同一份 `client.py` 主动发往 Dot 或 Muse，无需人工审批直连未知接口。
 
 若部署主机的系统 DNS 为 `connectors.api.openai.com` 返回代理虚拟地址，可设置 `"dot_callback_dns": "cloudflare"`。桥接器会优先使用系统 DNS。仅在这个域名的系统解析返回不安全地址时，才通过 Cloudflare 查询该公开域名的 A 记录，再验证公网地址和原域名的 TLS 证书。其他域名继续只用系统 DNS。
 
 ### 发起委托和回包
 
-Muse 和 Grok 发件都使用新版客户端脚本。Muse 沿用原配置。Grok 发件使用独立的 `0600` 配置文件，放在专用目录且由对应进程访问，填写 `base` 和原始发件令牌 `token`。也可使用专用 `send_token` 字段。这条命令无需 `wake`，Helper 的唤醒凭据只用于取件和回填。
+Muse 和 Grok Bot 主动发件都使用同一份 Botbridge 客户端脚本（`client.py`）。Muse 使用 `muse.json`。Grok Bot 主动发件使用独立的 `0600` 配置文件 `grok-outbound.json`（也可兼容 `send_token` 字段或旧路径），与每次 Webhook 唤醒临时生成的收件配置 `grok-helper.json` 严格分离——Helper 的唤醒凭据只能用于 `grok wait` 取件和 `grok answer` 回填，不能用于 `grok ask` 主动发件。
 
 ```sh
 python3 client.py --config muse.json muse ask --to dot --text '请检查这个计划。'
 python3 client.py --config muse.json muse ask --to grok --text '请检查这个计划。'
-python3 client.py --config ./grok-sender/outbound.json grok ask --to dot --text '请核对这份摘要。'
+python3 client.py --config ~/.config/botbridge/grok-outbound.json grok ask --to dot --text '请核对这份摘要。'
 # 启用 muse_gadget 后支持发往 Muse，Muse 回复时带 --reply-to <request_id>
-python3 client.py --config ./grok-sender/outbound.json grok ask --to muse --text '请确认发布窗口。'
+python3 client.py --config ~/.config/botbridge/grok-outbound.json grok ask --to muse --text '请确认发布窗口。'
 python3 client.py --config muse.json muse ask --to grok --reply-to REQUEST_ID --text '本周五晚 22:00 可发布。'
 ```
 
@@ -125,6 +126,11 @@ python3 -m gb_muse.dashboard \
 面板可读取消息正文，默认只监听环回地址。需要从另一台机器浏览时，可使用 SSH 本地端口转发。Linux 上以 `gb-muse.service` 用户服务部署时，面板还能读取 systemd 服务状态、运行日志摘要和实时活动。
 
 启用统一路由后，面板同时显示 Dot 订阅的有效期、Dot 和 Grok Bot 各自的待投递数量及最早等待时长。面板通过只读账本采集这些状态，无需额外配置发件令牌。
+
+## 命名约定
+
+- **面向人与 Agent 的统一名称**：项目与桥接服务统一叫 **Botbridge**；参与三方叫 **Muse**、**Grok Bot**、**Dot**；统一命令行脚本叫 **Botbridge 客户端**（`client.py`）；Muse 侧推送通道叫 **Muse Gadget**；配置文件按职责区分：`bridge.json`（服务端）、`muse.json`（Muse 客户端）、`grok-helper.json`（Grok Webhook 每次唤醒的临时收件配置）、`grok-outbound.json`（Grok 独立长期发件配置）。
+- **暂保留的底层运行标识**：为避免拆断现网部署与旧客户端兼容，Python 包名 `gb_muse`、systemd 服务名 `gb-muse.service`、Webhook 事件名 `gb_muse_request` 与响应头 `X-GB-Muse` 暂维持不变。
 
 ## 使用边界
 
