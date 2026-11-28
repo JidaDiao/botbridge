@@ -161,7 +161,7 @@
         <dl id="service-meta"></dl>
       </section>
       <section class="section" id="routing-section" aria-labelledby="routing-title" hidden>
-        <div class="line"><h2 id="routing-title">投递队列</h2><span class="tag dot" id="dot-subscription">等待采集</span><span class="tag dot" id="muse-connection" hidden></span></div>
+        <div class="line"><h2 id="routing-title">投递队列</h2><span class="tag dot" id="dot-subscription">等待采集</span><span class="tag dot" id="muse-connection" hidden></span><span class="tag dot" id="grok-cli-connection" hidden></span></div>
         <dl id="routing-meta"></dl>
       </section>
       <section class="section"><details><summary>最近服务事件</summary><ul class="events" id="events"></ul></details></section>
@@ -189,7 +189,11 @@
     dot_subscription_available:'Dot 订阅可用', dot_subscription_unavailable:'Dot 订阅不可用', route_expired:'路由任务到期',
     muse_delivery_accepted:'Muse 推送成功', muse_delivery_failed:'Muse 推送失败',
     muse_outbox_expired:'Muse 队列投递到期',
-    muse_gadget_available:'Muse Gadget 在线', muse_gadget_unavailable:'Muse Gadget 离线'};
+    muse_gadget_available:'Muse Gadget 在线', muse_gadget_unavailable:'Muse Gadget 离线',
+    grok_cli_delivery_accepted:'Grok CLI 推送成功', grok_cli_delivery_failed:'Grok CLI 推送失败',
+    grok_cli_delivery_uncertain:'Grok CLI 送达待核对', grok_cli_reconciled:'Grok CLI 核对已送达',
+    grok_cli_outbox_expired:'Grok CLI 队列到期',
+    grok_cli_available:'Grok CLI 在线', grok_cli_unavailable:'Grok CLI 离线'};
 
   const step = 60;
   let wake = '', limit = step, auto = true, older = false;
@@ -312,6 +316,7 @@
   function showHelper(remote) {
     const ledger = remote?.ledger;
     const runtime = remote?.helpers;
+    const grokCli = remote?.routing?.grok_cli;
     const runs = ledger?.runs ?? [];
     const active = runs.find(run => ['active','accepted','sending','unknown'].includes(run.phase)) ??
       runs.find(run => run.phase === 'queued') ?? runs[0];
@@ -319,12 +324,14 @@
     const age = signal ? remote.at - signal.seen : Infinity;
     const fresh = age >= 0 && age < remote?.helper_window;
     let label = '未取得';
-    if (active && ['closing','released','rejected'].includes(active.phase)) label = '已停止取件';
+    if (grokCli && (!active || ['closing','released','rejected'].includes(active.phase))) {
+      label = '已切换 CLI 直投';
+    } else if (active && ['closing','released','rejected'].includes(active.phase)) label = '已停止取件';
     else if (active?.phase === 'queued') label = '等待唤醒';
     else if (runtime && active && active.phase !== 'active') label = '等待 Helper 登记';
     else if (runtime && active) label = fresh ? (signal.action === 'closed' ? '已停止取件' : '在线') :
       (signal ? '心跳超时' : '未观测到心跳');
-    status('helper-state', label, label === '在线' ? 'good' : 'warn');
+    status('helper-state', label, (label === '在线' || label === '已切换 CLI 直投') ? 'good' : 'warn');
     const selected = ledger?.selected;
     const old = selected && runtime?.[selected.id];
     $('room-helper').textContent = selected?.id === active?.id ? label :
@@ -386,9 +393,27 @@
         museRows.push(['Muse 最近错误', muse.last_error + (muse.last_error_at != null ? ' · ' + time(muse.last_error_at) : '')]);
       }
     }
+    const grokCli = routing.grok_cli;
+    const grokCliTag = $('grok-cli-connection');
+    grokCliTag.hidden = !grokCli;
+    const grokCliRows = [];
+    if (grokCli) {
+      status('grok-cli-connection', grokCli.connected ? 'Grok CLI 在线' : 'Grok CLI 离线', grokCli.connected ? 'good' : 'warn');
+      const cliState = grokCli.connected ? (grokCli.bot_name ? '在线 · ' + grokCli.bot_name : '在线') :
+        ('离线' + (grokCli.error ? ' · ' + grokCli.error : ''));
+      const parts = [grokCli.queued + ' 条待投递'];
+      if (grokCli.uncertain) parts.push(grokCli.uncertain + ' 条待核对');
+      if (grokCli.oldest_seconds != null) parts.push('最早等待 ' + grokCli.oldest_seconds + ' 秒');
+      grokCliRows.push(['Grok CLI', cliState], ['Grok CLI 队列', parts.join(' · ')]);
+      if (grokCli.last_delivered_at != null) grokCliRows.push(['Grok CLI 最近送达', time(grokCli.last_delivered_at)]);
+      if (grokCli.last_error) {
+        grokCliRows.push(['Grok CLI 最近错误', grokCli.last_error + (grokCli.last_error_at != null ? ' · ' + time(grokCli.last_error_at) : '')]);
+      }
+    }
     rows('routing-meta', [
       ...counts,
       ...museRows,
+      ...grokCliRows,
       ...(Number.isFinite(expiry) ? [['Dot 订阅到期', time(expiry / 1000)]] : [])
     ]);
   }

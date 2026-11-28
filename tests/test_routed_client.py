@@ -1,3 +1,4 @@
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -345,6 +346,71 @@ class RoutedClientTests(unittest.TestCase):
             payload = emit.call_args.args[0]
             self.assertEqual((payload["state"], payload["error"]), ("request_rejected", err_code))
             self.assertIn(snippet, payload["message"])
+
+    def test_grok_cli_async_intake_reply_recover_and_v1_mutual_exclusion(self):
+        outbound = {"base": self.base, "token": "fixture-grok-send-token"}
+        calls = []
+
+        def fake_request(url, _token, data=None, **_kwargs):
+            calls.append((url, data))
+            return {"request_id": data["request_id"], "state": "queued", "delivery": "grok_cli"}
+
+        # 1. Grok ask in grok_cli mode exits immediately on intake without polling.
+        with patch.object(client, "request_json", side_effect=fake_request), \
+                patch.object(client, "emit") as emit:
+            code = client.perform("grok", "ask", self.ask("dot"), outbound, self.journal)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(emit.call_args.args[0]["delivery"], "grok_cli")
+        self.assertEqual(self.journal.incomplete(), [])
+
+        # 2. Grok recover on answered grok_cli request without reply (still pushing) exits 0.
+        peer = hashlib.sha256(outbound["token"].encode("utf-8")).hexdigest()
+        req_id = "1" * 32
+        op = self.journal.save(
+            client.ROUTED_SUBMIT,
+            {"request_id": req_id, "to": "dot", "text": "push pending"},
+            target=json.dumps(["grok", self.base, peer], ensure_ascii=False),
+        )
+        with patch.object(client, "request_json", return_value={
+            "request_id": req_id, "state": "answered", "delivery": "grok_cli", "grok_delivery": "queued",
+        }), patch.object(client, "emit") as emit:
+            code = client.perform("grok", "recover", SimpleNamespace(operation=op, timeout=5), outbound, self.journal)
+        self.assertEqual(code, 0)
+        self.assertEqual(emit.call_args.args[0]["grok_delivery"], "queued")
+        self.assertEqual(self.journal.incomplete(), [])
+
+        # 3. Grok recover on terminally failed push exposes fallback reply.
+        fb_id = "2" * 32
+        op_fb = self.journal.save(
+            client.ROUTED_SUBMIT,
+            {"request_id": fb_id, "to": "muse", "text": "fallback"},
+            target=json.dumps(["grok", self.base, peer], ensure_ascii=False),
+        )
+        with patch.object(client, "request_json", return_value={
+            "request_id": fb_id, "state": "answered", "reply": "兜底回复",
+            "delivery": "grok_cli", "grok_delivery": "failed",
+        }), patch.object(client, "emit") as emit:
+            code = client.perform("grok", "recover", SimpleNamespace(operation=op_fb, timeout=5), outbound, self.journal)
+        self.assertEqual(code, 0)
+        self.assertEqual(emit.call_args.args[0]["reply"], "兜底回复")
+
+        # 4. Legacy v1 muse submit blocked by grok_cli_mode_active closes journal with guidance.
+        err = client.APIError("grok_cli_mode_active", 409, bridge_response=True)
+        with patch.object(client, "post", side_effect=err), patch.object(client, "emit") as emit:
+            code = client.perform("muse", "ask", SimpleNamespace(to=None, text="旧命令", reply_to=None, timeout=None),
+                                  self.muse, self.journal)
+        self.assertEqual(code, 1)
+        self.assertIn("Grok CLI", emit.call_args.args[0]["message"])
+        self.assertEqual(self.journal.incomplete(), [])
+
+        # 5. Grok reply_target_mismatch produces actionable guidance.
+        with patch.object(client, "request_json",
+                          side_effect=client.APIError("reply_target_mismatch", 409, bridge_response=True)), \
+                patch.object(client, "emit") as emit:
+            code = client.perform("grok", "ask", self.ask("dot", reply_to="a" * 32), outbound, self.journal)
+        self.assertEqual(code, 1)
+        self.assertIn("--to", emit.call_args.args[0]["message"])
 
 
 if __name__ == "__main__":

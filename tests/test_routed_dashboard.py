@@ -181,13 +181,26 @@ class RoutedDashboardTests(unittest.TestCase):
         self.assertEqual(self.routes.read_bytes(), corrupt)
 
     def test_recent_routing_events_contain_only_names_and_timestamps(self):
-        events = ("dot_subscription_available", "dot_subscription_unavailable", "route_expired",
-                  "muse_delivery_accepted", "muse_delivery_failed", "muse_outbox_expired",
-                  "muse_gadget_available", "muse_gadget_unavailable")
-        lines = "\n".join(json.dumps({"MESSAGE": f"WARNING {event} private={self.body}",
-                                     "__REALTIME_TIMESTAMP": "2000000"}) for event in events)
-        with patch.object(dashboard, "command", return_value=lines):
-            self.assertEqual(dashboard.recent_events(), [{"at": 2.0, "kind": event} for event in events])
+        legacy_events = (
+            "dot_subscription_available", "dot_subscription_unavailable", "route_expired",
+            "muse_delivery_accepted", "muse_delivery_failed", "muse_outbox_expired",
+            "muse_gadget_available", "muse_gadget_unavailable",
+        )
+        grok_cli_events = (
+            "grok_cli_delivery_accepted", "grok_cli_delivery_failed", "grok_cli_delivery_uncertain",
+            "grok_cli_reconciled", "grok_cli_outbox_expired",
+            "grok_cli_available", "grok_cli_unavailable",
+        )
+        for batch in (legacy_events, grok_cli_events):
+            lines = "\n".join(json.dumps({"MESSAGE": f"WARNING {event} private={self.body}",
+                                         "__REALTIME_TIMESTAMP": "2000000"}) for event in batch)
+            with patch.object(dashboard, "command", return_value=lines):
+                self.assertEqual(dashboard.recent_events(), [{"at": 2.0, "kind": event} for event in batch])
+        all_events = legacy_events + grok_cli_events
+        all_lines = "\n".join(json.dumps({"MESSAGE": f"WARNING {event} private={self.body}",
+                                         "__REALTIME_TIMESTAMP": "2000000"}) for event in all_events)
+        with patch.object(dashboard, "command", return_value=all_lines):
+            self.assertEqual(dashboard.recent_events(), [{"at": 2.0, "kind": event} for event in all_events[:10]])
 
     def test_muse_gadget_status_reports_socket_queue_and_errors_without_private_leaks(self):
         import socket as std_socket
@@ -283,6 +296,60 @@ class RoutedDashboardTests(unittest.TestCase):
         )
         parsed = json.loads(raw)
         self.assertTrue(parsed["routing"]["dot"]["subscribed"])
+
+    def test_grok_cli_status_reports_probe_queue_staleness_and_hides_when_disabled(self):
+        secret_target = "private-target-uuid-do-not-leak"
+        secret_cmd = "/home/private-user/.local/bin/gbot"
+        router = Router(
+            self.routes, self.ledger, lambda: None,
+            binding=(self.chat, self.bot, self.owner), now=lambda: self.now,
+            grok_cli_enabled=True, grok_cli_target=secret_target, grok_cli_command=secret_cmd,
+        )
+        router.record_grok_cli_probe(connected=True, bot_name="Botbridge", error=None)
+        router.submit("muse", "grok", "a" * 32, self.body)
+        router.submit("dot", "grok", "b" * 32, self.body)
+        job = router.claim_grok_cli(target=secret_target)
+        router.grok_cli_delivery(job["id"], "unknown", error="send_timeout")
+
+        with patch.object(dashboard.time, "time", return_value=self.now + 20):
+            data = dashboard.snapshot(
+                database=self.database,
+                metadata={"errors": {}, "service": {"state": "active", "pid": None}},
+            )["routing"]
+
+        self.assertEqual(data["queues"]["grok"], {"queued": 2, "oldest_seconds": 20})
+        self.assertEqual(data["grok_cli"], {
+            "connected": True,
+            "bot_name": "Botbridge",
+            "error": None,
+            "queued": 1,
+            "uncertain": 1,
+            "oldest_seconds": 20,
+            "last_error": "send_timeout",
+            "last_error_at": self.now,
+            "last_delivered_at": None,
+            "probe_at": self.now,
+        })
+        serialized = json.dumps(data)
+        for private in (self.body, secret_target, secret_cmd):
+            self.assertNotIn(private, serialized)
+
+        # Stale probe (>120s old) downgrades connected to False.
+        with patch.object(dashboard.time, "time", return_value=self.now + 200):
+            stale = dashboard.snapshot(
+                database=self.database,
+                metadata={"errors": {}, "service": {"state": "active", "pid": None}},
+            )["routing"]["grok_cli"]
+        self.assertEqual((stale["connected"], stale["error"]), (False, "probe_stale"))
+
+        # Disabling grok_cli hides grok_cli from dashboard snapshot cleanly.
+        Router(
+            self.routes, self.ledger, lambda: None,
+            binding=(self.chat, self.bot, self.owner), now=lambda: self.now,
+            grok_cli_enabled=False,
+        )
+        degraded = self.snapshot()["routing"]
+        self.assertNotIn("grok_cli", degraded)
 
 
 if __name__ == "__main__":

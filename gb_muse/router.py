@@ -13,6 +13,7 @@ from .ledger import Rejected
 
 LOG = logging.getLogger("gb_muse.router")
 ID = re.compile(r"[0-9a-f]{32}")
+GROK_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 NON_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 ROUTES = {"muse": {"dot", "grok"}, "dot": {"grok", "muse"}, "grok": {"dot", "muse"}}
 PENDING = {"queued", "delivered"}
@@ -21,6 +22,10 @@ MUSE_CLAIM_LEASE_SECONDS = 75
 MUSE_REPLY_DELIVERY_SECONDS = 3600
 MUSE_REPLY_WATCH_SECONDS = 7 * 24 * 3600
 MUSE_MAX_ATTEMPTS = 20
+GROK_CLAIM_LEASE_SECONDS = 90
+GROK_RECONCILE_LEASE_SECONDS = 30
+GROK_REPLY_DELIVERY_SECONDS = 3600
+GROK_MAX_ATTEMPTS = 20
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS route_binding (
     slot INTEGER PRIMARY KEY CHECK (slot = 1), name TEXT NOT NULL
@@ -31,7 +36,9 @@ CREATE TABLE IF NOT EXISTS route_requests (
     state TEXT NOT NULL DEFAULT 'queued', reply TEXT, kind TEXT, error TEXT,
     grok_id TEXT UNIQUE, reply_token TEXT, dot_context TEXT, attempts INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL, next_attempt REAL NOT NULL, deadline REAL NOT NULL, delivered_at REAL,
-    muse_push INTEGER NOT NULL DEFAULT 0, reply_request_id TEXT, muse_reply_queued INTEGER NOT NULL DEFAULT 0
+    muse_push INTEGER NOT NULL DEFAULT 0, reply_request_id TEXT, muse_reply_queued INTEGER NOT NULL DEFAULT 0,
+    grok_push INTEGER NOT NULL DEFAULT 0, grok_reply_queued INTEGER NOT NULL DEFAULT 0,
+    grok_cli_delivery INTEGER NOT NULL DEFAULT 0, grok_target TEXT
 );
 CREATE INDEX IF NOT EXISTS route_queue ON route_requests (target, state, created);
 CREATE TABLE IF NOT EXISTS muse_outbox (
@@ -67,11 +74,54 @@ CREATE TABLE IF NOT EXISTS muse_status (
     socket_path TEXT,
     session_id TEXT
 );
+CREATE TABLE IF NOT EXISTS grok_outbox (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reply_kind TEXT,
+    text TEXT NOT NULL,
+    reply_to TEXT,
+    target TEXT,
+    state TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    offline_attempts INTEGER NOT NULL DEFAULT 0,
+    reconcile_attempts INTEGER NOT NULL DEFAULT 0,
+    created REAL NOT NULL,
+    next_attempt REAL NOT NULL,
+    deadline REAL NOT NULL,
+    delivered_at REAL,
+    grok_message_id TEXT,
+    last_error TEXT,
+    UNIQUE(kind, request_id)
+);
+CREATE INDEX IF NOT EXISTS grok_outbox_queue ON grok_outbox (state, next_attempt, created);
+CREATE TABLE IF NOT EXISTS grok_cli_status (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    last_error TEXT,
+    last_error_at REAL,
+    last_delivered_at REAL,
+    enabled INTEGER,
+    target TEXT,
+    command TEXT,
+    probe_connected INTEGER,
+    probe_bot_name TEXT,
+    probe_error TEXT,
+    probe_at REAL
+);
 """
 
 
 def identifier(value):
     return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def _same_grok_target(left, right):
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    if GROK_UUID.fullmatch(left) and GROK_UUID.fullmatch(right):
+        return left.lower() == right.lower()
+    return left == right
 
 
 def valid_text(value):
@@ -86,7 +136,8 @@ def valid_text(value):
 class Router:
     def __init__(self, database, grok_ledger, notify, *, now=time.time, binding=None,
                  grok_view=None, delivery_seconds=600, reply_seconds=600, queue_limit=64,
-                 wait_slots=None, muse_enabled=False, muse_session_id=None, muse_socket=None):
+                 wait_slots=None, muse_enabled=False, muse_session_id=None, muse_socket=None,
+                 grok_cli_enabled=False, grok_cli_target=None, grok_cli_command=None):
         self.database = database
         self.grok = grok_ledger
         self.grok_view = grok_view or (lambda request_id: self.grok.view(request_id, status={}))
@@ -99,6 +150,9 @@ class Router:
         self.muse_enabled = bool(muse_enabled)
         self.muse_session_id = muse_session_id if self.muse_enabled else None
         self.muse_socket = str(muse_socket) if (self.muse_enabled and muse_socket is not None) else None
+        self.grok_cli_enabled = bool(grok_cli_enabled)
+        self.grok_cli_target = grok_cli_target if self.grok_cli_enabled else None
+        self.grok_cli_command = str(grok_cli_command) if (self.grok_cli_enabled and grok_cli_command is not None) else None
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -109,6 +163,14 @@ class Router:
                 db.execute("ALTER TABLE route_requests ADD COLUMN reply_request_id TEXT")
             if "muse_reply_queued" not in columns:
                 db.execute("ALTER TABLE route_requests ADD COLUMN muse_reply_queued INTEGER NOT NULL DEFAULT 0")
+            if "grok_push" not in columns:
+                db.execute("ALTER TABLE route_requests ADD COLUMN grok_push INTEGER NOT NULL DEFAULT 0")
+            if "grok_reply_queued" not in columns:
+                db.execute("ALTER TABLE route_requests ADD COLUMN grok_reply_queued INTEGER NOT NULL DEFAULT 0")
+            if "grok_cli_delivery" not in columns:
+                db.execute("ALTER TABLE route_requests ADD COLUMN grok_cli_delivery INTEGER NOT NULL DEFAULT 0")
+            if "grok_target" not in columns:
+                db.execute("ALTER TABLE route_requests ADD COLUMN grok_target TEXT")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS route_reply_request_id
                 ON route_requests (reply_request_id) WHERE reply_request_id IS NOT NULL""")
             outbox_columns = {row[1] for row in db.execute("PRAGMA table_info(muse_outbox)")}
@@ -125,29 +187,147 @@ class Router:
                 db.execute("ALTER TABLE muse_status ADD COLUMN socket_path TEXT")
             if "session_id" not in status_columns:
                 db.execute("ALTER TABLE muse_status ADD COLUMN session_id TEXT")
+            grok_outbox_columns = {row[1] for row in db.execute("PRAGMA table_info(grok_outbox)")}
+            if "reconcile_attempts" not in grok_outbox_columns:
+                db.execute("ALTER TABLE grok_outbox ADD COLUMN reconcile_attempts INTEGER NOT NULL DEFAULT 0")
+            if "offline_attempts" not in grok_outbox_columns:
+                db.execute("ALTER TABLE grok_outbox ADD COLUMN offline_attempts INTEGER NOT NULL DEFAULT 0")
+            grok_status_columns = {row[1] for row in db.execute("PRAGMA table_info(grok_cli_status)")}
+            for col_name, col_type in (
+                ("enabled", "INTEGER"),
+                ("target", "TEXT"),
+                ("command", "TEXT"),
+                ("probe_connected", "INTEGER"),
+                ("probe_bot_name", "TEXT"),
+                ("probe_error", "TEXT"),
+                ("probe_at", "REAL"),
+            ):
+                if col_name not in grok_status_columns:
+                    db.execute(f"ALTER TABLE grok_cli_status ADD COLUMN {col_name} {col_type}")
             if binding is not None:
                 bound = json.dumps(binding, ensure_ascii=False)
                 db.execute("INSERT OR IGNORE INTO route_binding VALUES (1, ?)", (bound,))
                 if db.execute("SELECT name FROM route_binding WHERE slot=1").fetchone()[0] != bound:
                     raise Rejected("route_binding_mismatch")
+            now = self.now()
+            prev_grok = db.execute("SELECT target FROM grok_cli_status WHERE slot=1").fetchone()
+            prior_target = prev_grok["target"] if prev_grok else None
+            if prior_target:
+                # Backfill legacy Grok CLI requests created before grok_target existed so
+                # switching targets can never route old replies to a newly bound bot.
+                db.execute("""UPDATE route_requests SET grok_target=?
+                    WHERE source='grok' AND grok_push=1 AND grok_target IS NULL""", (prior_target,))
+            if self.grok_cli_enabled and self.grok_cli_target and prior_target and not _same_grok_target(prior_target, self.grok_cli_target):
+                pending_for_rebind = db.execute("""
+                    SELECT id, kind, request_id, source, target FROM grok_outbox
+                    WHERE state IN ('queued','sending','uncertain')
+                """).fetchall()
+                for item in pending_for_rebind:
+                    if item["target"] is not None and _same_grok_target(item["target"], self.grok_cli_target):
+                        continue
+                    db.execute("""UPDATE grok_outbox
+                        SET state='failed', last_error='target_changed'
+                        WHERE id=?""", (item["id"],))
+                    if item["kind"] != "request":
+                        continue
+                    updated = db.execute("""UPDATE route_requests
+                        SET state='delivery_failed', error='target_changed'
+                        WHERE id=? AND state='queued'""", (item["request_id"],))
+                    if updated.rowcount:
+                        self._notify_muse_grok_cli_failure(
+                            db, item, reply_kind="failed",
+                            text="原委托未能送达 Grok Bot（原因：target_changed），请按需重试。",
+                            now=now,
+                        )
+            if self.grok_cli_enabled:
+                # Any in-flight sending row left by a crashed/restarted process may already have
+                # reached Grok; move it to read-only thread reconciliation instead of resending.
+                db.execute("""UPDATE grok_outbox
+                    SET state='uncertain', reconcile_attempts=0, next_attempt=?,
+                        last_error=coalesce(last_error, 'send_interrupted')
+                    WHERE state='sending'""", (now,))
+            else:
+                # When falling back to Webhook+Helper, seamlessly hand over never-attempted
+                # CLI requests to legacy handoff, but never duplicate already-attempted ones.
+                pending_grok = db.execute("""
+                    SELECT id, kind, request_id, source, state, attempts FROM grok_outbox
+                    WHERE state IN ('queued','sending','uncertain')
+                """).fetchall()
+                for item in pending_grok:
+                    db.execute("""UPDATE grok_outbox SET state='failed', last_error='grok_cli_disabled'
+                        WHERE id=?""", (item["id"],))
+                    if item["kind"] != "request":
+                        continue
+                    if item["state"] == "queued" and item["attempts"] == 0:
+                        handed_over = db.execute("""UPDATE route_requests
+                            SET grok_cli_delivery=0, grok_id=coalesce(grok_id, ?)
+                            WHERE id=? AND state='queued' AND grok_cli_delivery=1 AND deadline>?""",
+                            (secrets.token_hex(16), item["request_id"], now))
+                        if not handed_over.rowcount:
+                            expired_upd = db.execute("""UPDATE route_requests
+                                SET state='expired'
+                                WHERE id=? AND state='queued' AND deadline<=?""",
+                                (item["request_id"], now))
+                            if expired_upd.rowcount:
+                                self._notify_muse_grok_cli_failure(
+                                    db, item, reply_kind="expired",
+                                    text="原委托在有效期内未能投递给 Grok Bot，请按需重试。",
+                                    now=now,
+                                )
+                    else:
+                        updated = db.execute("""UPDATE route_requests
+                            SET state='delivery_failed', error='grok_cli_disabled'
+                            WHERE id=? AND state='queued'""", (item["request_id"],))
+                        if updated.rowcount:
+                            self._notify_muse_grok_cli_failure(
+                                db, item, reply_kind="failed",
+                                text="原委托投递中断（Grok CLI 模式已关闭），请按需重试。",
+                                now=now,
+                            )
+            # Clear previous process probe results on startup so dashboard waits for a fresh probe.
+            db.execute("""INSERT INTO grok_cli_status
+                (slot, enabled, target, command, probe_connected, probe_bot_name, probe_error, probe_at)
+                VALUES (1, ?, ?, ?, NULL, NULL, NULL, NULL)
+                ON CONFLICT(slot) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    target=coalesce(excluded.target, grok_cli_status.target),
+                    command=excluded.command,
+                    probe_connected=NULL,
+                    probe_bot_name=NULL,
+                    probe_error=NULL,
+                    probe_at=NULL""",
+                (1 if self.grok_cli_enabled else 0, self.grok_cli_target, self.grok_cli_command))
+
             previous = db.execute("SELECT session_id FROM muse_status WHERE slot=1").fetchone()
             prior_session = previous["session_id"] if previous else None
             # Prevent queued outbox messages from a previous side chat from leaking
             # into a newly rebound Muse session_id.
             if self.muse_enabled and self.muse_session_id and prior_session and prior_session != self.muse_session_id:
-                stale_requests = [row["request_id"] for row in db.execute("""
-                    SELECT request_id FROM muse_outbox
+                stale_requests = db.execute("""
+                    SELECT request_id, source FROM muse_outbox
                     WHERE kind='request' AND state='queued'
                       AND (session_id IS NULL OR session_id!=?)
-                """, (self.muse_session_id,)).fetchall()]
+                """, (self.muse_session_id,)).fetchall()
                 db.execute("""UPDATE muse_outbox
                     SET state='failed', last_error='session_id_changed'
                     WHERE state='queued' AND (session_id IS NULL OR session_id!=?)""",
                     (self.muse_session_id,))
-                for req_id in stale_requests:
-                    db.execute("""UPDATE route_requests
+                for item in stale_requests:
+                    updated = db.execute("""UPDATE route_requests
                         SET state='delivery_failed', error='session_id_changed'
-                        WHERE id=? AND state='queued'""", (req_id,))
+                        WHERE id=? AND state='queued'""", (item["request_id"],))
+                    if updated.rowcount and item["source"] == "grok":
+                        req_row = db.execute(
+                            "SELECT source, grok_push, grok_target FROM route_requests WHERE id=?",
+                            (item["request_id"],),
+                        ).fetchone()
+                        if req_row and self._can_push_grok(req_row):
+                            self._queue_grok_outbox(
+                                db, kind="notice", request_id=item["request_id"], source="muse",
+                                reply_kind="failed",
+                                text="原委托未能送达 Muse（原因：session_id_changed），请按需重试。",
+                                now=now, deadline=self._grok_reply_deadline(now),
+                            )
             db.execute("""INSERT INTO muse_status (slot, enabled, socket_path, session_id)
                 VALUES (1, ?, ?, ?)
                 ON CONFLICT(slot) DO UPDATE SET
@@ -178,8 +358,38 @@ class Router:
             grok_id, grok_result_id, self.muse_session_id, now, now, deadline,
         ))
 
+    def _queue_grok_outbox(self, db, *, kind, request_id, source, text, now, deadline,
+                           reply_kind=None, reply_to=None):
+        db.execute("""INSERT OR IGNORE INTO grok_outbox
+            (id, kind, request_id, source, reply_kind, text, reply_to, target,
+             created, next_attempt, deadline)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
+            secrets.token_hex(16), kind, request_id, source, reply_kind, text, reply_to,
+            self.grok_cli_target, now, now, deadline,
+        ))
+
     def _reply_deadline(self, now):
         return now + max(self.delivery_seconds, MUSE_REPLY_DELIVERY_SECONDS)
+
+    def _grok_reply_deadline(self, now):
+        return now + max(self.delivery_seconds, GROK_REPLY_DELIVERY_SECONDS)
+
+    def _can_push_grok(self, row):
+        if not (self.grok_cli_enabled and self.grok_cli_target):
+            return False
+        if row["source"] != "grok" or not row["grok_push"]:
+            return False
+        bound_target = row["grok_target"]
+        return bool(bound_target and _same_grok_target(bound_target, self.grok_cli_target))
+
+    @staticmethod
+    def _recover_expired_sending(db, now):
+        # Any sending row whose lease elapsed without a delivery receipt may have reached Grok;
+        # never resend blindly—transition to read-only thread reconciliation.
+        db.execute("""UPDATE grok_outbox
+            SET state='uncertain', reconcile_attempts=0, next_attempt=?,
+                last_error=coalesce(last_error, 'send_interrupted')
+            WHERE state='sending' AND next_attempt<=?""", (now, now))
 
     def _answer_inbound_muse(self, db, parent, target, request_id, text, now):
         if parent["source"] != target:
@@ -192,13 +402,15 @@ class Router:
         if db.execute("SELECT 1 FROM route_requests WHERE id=? OR reply_request_id=?",
                       (request_id, request_id)).fetchone():
             raise Rejected("request_id_conflict", 409)
+        push_to_grok = self._can_push_grok(parent)
         if parent["state"] == "delivered":
             # Delivered inbound Muse requests do not expire waiting for a reply.
             updated = db.execute("""
                 UPDATE route_requests
-                SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?
+                SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END
                 WHERE id=? AND state='delivered'
-            """, (text, request_id, parent["id"]))
+            """, (text, request_id, 1 if push_to_grok else 0, parent["id"]))
         elif parent["state"] == "queued":
             if not parent["attempts"]:
                 raise Rejected("request_not_delivered", 409)
@@ -206,13 +418,19 @@ class Router:
                 raise Rejected("request_closed", 409)
             updated = db.execute("""
                 UPDATE route_requests
-                SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?
+                SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END
                 WHERE id=? AND state='queued' AND deadline>?
-            """, (text, request_id, parent["id"], now))
+            """, (text, request_id, 1 if push_to_grok else 0, parent["id"], now))
         else:
             raise Rejected("request_closed", 409)
         if not updated.rowcount:
             raise Rejected("request_closed", 409)
+        if push_to_grok:
+            self._queue_grok_outbox(
+                db, kind="reply", request_id=parent["id"], source="muse",
+                reply_kind="answer", text=text, now=now, deadline=self._grok_reply_deadline(now),
+            )
         # If Muse already received and answered the inbound request before outbox
         # confirmation was persisted, do not redeliver the request prompt.
         db.execute("""
@@ -223,60 +441,145 @@ class Router:
         return {"request_id": request_id, "reply_to": parent["id"],
                 "state": "reply_saved", "duplicate": False}
 
+    def _answer_inbound_grok(self, db, parent, target, request_id, text, now):
+        if parent["source"] != target:
+            raise Rejected("reply_target_mismatch", 409)
+        if parent["state"] == "answered":
+            if parent["reply_request_id"] == request_id and parent["reply"] == text:
+                return {"request_id": request_id, "reply_to": parent["id"],
+                        "state": "reply_saved", "duplicate": True}
+            raise Rejected("reply_already_saved", 409)
+        if db.execute("SELECT 1 FROM route_requests WHERE id=? OR reply_request_id=?",
+                      (request_id, request_id)).fetchone():
+            raise Rejected("request_id_conflict", 409)
+        push_to_muse = bool(self.muse_enabled and parent["source"] == "muse" and parent["muse_push"])
+        if parent["state"] == "delivered":
+            updated = db.execute("""
+                UPDATE route_requests
+                SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END
+                WHERE id=? AND state='delivered'
+            """, (text, request_id, 1 if push_to_muse else 0, parent["id"]))
+        elif parent["state"] == "queued":
+            if not parent["attempts"]:
+                raise Rejected("request_not_delivered", 409)
+            outbox_row = db.execute(
+                "SELECT state, next_attempt FROM grok_outbox WHERE kind='request' AND request_id=?",
+                (parent["id"],),
+            ).fetchone()
+            in_flight = bool(outbox_row and outbox_row["state"] == "sending" and outbox_row["next_attempt"] > now)
+            uncertain = bool(outbox_row and outbox_row["state"] == "uncertain")
+            if parent["deadline"] <= now and not in_flight and not (uncertain and parent["muse_push"]):
+                raise Rejected("request_closed", 409)
+            updated = db.execute("""
+                UPDATE route_requests
+                SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END
+                WHERE id=? AND state='queued'
+            """, (text, request_id, 1 if push_to_muse else 0, parent["id"]))
+        else:
+            raise Rejected("request_closed", 409)
+        if not updated.rowcount:
+            raise Rejected("request_closed", 409)
+        if push_to_muse:
+            self._queue_muse_outbox(
+                db, kind="reply", request_id=parent["id"], source="grok",
+                reply_kind="answer", text=text, now=now, deadline=self._reply_deadline(now),
+            )
+        # If Grok already received and replied before outbox confirmation or thread
+        # reconciliation completed, converge the outbox row to delivered.
+        db.execute("""
+            UPDATE grok_outbox SET state='delivered', delivered_at=coalesce(delivered_at, ?), last_error=NULL
+            WHERE kind='request' AND request_id=? AND state IN ('queued','sending','uncertain')
+        """, (now, parent["id"]))
+        LOG.info("grok_reply_saved request=%s reply_to=%s target=%s", request_id, parent["id"], target)
+        return {"request_id": request_id, "reply_to": parent["id"],
+                "state": "reply_saved", "duplicate": False}
+
     def submit(self, source, target, request_id, text, reply_to=None):
-        if not isinstance(target, str) or target not in self.allowed_targets(source):
-            raise Rejected("route_not_allowed", 403)
         if not identifier(request_id) or not valid_text(text) or (reply_to is not None and not identifier(reply_to)):
             raise Rejected("invalid_request", 400)
         now = self.now()
         muse_push = 0
+        grok_push = 0
+        grok_cli_delivery = 0
+        saved_reply = None
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if source == "muse" and reply_to is not None:
                 parent = db.execute("SELECT * FROM route_requests WHERE id=?", (reply_to,)).fetchone()
                 if parent is not None and parent["target"] == "muse":
-                    return self._answer_inbound_muse(db, parent, target, request_id, text, now)
-            if db.execute("SELECT 1 FROM route_requests WHERE reply_request_id=?", (request_id,)).fetchone():
-                raise Rejected("request_id_conflict")
-            row = db.execute("SELECT * FROM route_requests WHERE id=?", (request_id,)).fetchone()
-            if row:
-                if (row["source"], row["target"], row["text"], row["reply_to"]) != (source, target, text, reply_to):
+                    if not isinstance(target, str) or target not in ROUTES.get(source, set()):
+                        raise Rejected("route_not_allowed", 403)
+                    saved_reply = self._answer_inbound_muse(db, parent, target, request_id, text, now)
+            elif source == "grok" and reply_to is not None:
+                parent = db.execute("SELECT * FROM route_requests WHERE id=?", (reply_to,)).fetchone()
+                if parent is not None and parent["target"] == "grok" and parent["grok_cli_delivery"]:
+                    # Allow replying to an inbound Muse request even when muse_gadget is disabled
+                    # (Muse is waiting synchronously in degraded mode).
+                    if not isinstance(target, str) or target not in ROUTES.get(source, set()):
+                        raise Rejected("route_not_allowed", 403)
+                    saved_reply = self._answer_inbound_grok(db, parent, target, request_id, text, now)
+            if saved_reply is None:
+                if not isinstance(target, str) or target not in self.allowed_targets(source):
+                    raise Rejected("route_not_allowed", 403)
+                if db.execute("SELECT 1 FROM route_requests WHERE reply_request_id=?", (request_id,)).fetchone():
                     raise Rejected("request_id_conflict")
-            else:
-                if reply_to and not db.execute(
-                    "SELECT 1 FROM route_requests WHERE id=? AND source=? AND target=?",
-                    (reply_to, source, target),
-                ).fetchone():
-                    raise Rejected("unknown_reply_to", 404)
-                # Async delivered items (target='muse' or muse_push=1) wait indefinitely for
-                # replies and must not consume outbound delivery queue capacity.
-                count = db.execute("""SELECT count(*) FROM route_requests
-                    WHERE target=? AND deadline>? AND (
-                        state IN ('queued','handoff')
-                        OR (state='delivered' AND target!='muse' AND muse_push=0)
-                    )""", (target, now)).fetchone()[0]
-                if count >= self.queue_limit:
-                    raise Rejected("queue_full", 429)
-                muse_push = 1 if (source == "muse" and self.muse_enabled) else 0
-                db.execute("""INSERT INTO route_requests
-                    (id,source,target,text,reply_to,grok_id,reply_token,created,next_attempt,deadline,muse_push)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
-                    request_id, source, target, text, reply_to,
-                    secrets.token_hex(16) if target == "grok" else None,
-                    secrets.token_hex(16) if target == "dot" else None,
-                    now, now, now + self.delivery_seconds, muse_push,
-                ))
-                if target == "muse":
-                    self._queue_muse_outbox(
-                        db, kind="request", request_id=request_id, source=source,
-                        text=text, reply_to=reply_to, now=now, deadline=now + self.delivery_seconds,
-                    )
+                row = db.execute("SELECT * FROM route_requests WHERE id=?", (request_id,)).fetchone()
+                if row:
+                    if (row["source"], row["target"], row["text"], row["reply_to"]) != (source, target, text, reply_to):
+                        raise Rejected("request_id_conflict")
+                else:
+                    if reply_to and not db.execute(
+                        "SELECT 1 FROM route_requests WHERE id=? AND source=? AND target=?",
+                        (reply_to, source, target),
+                    ).fetchone():
+                        raise Rejected("unknown_reply_to", 404)
+                    # Async delivered items wait indefinitely for replies and must not consume
+                    # outbound delivery queue capacity.
+                    count = db.execute("""SELECT count(*) FROM route_requests
+                        WHERE target=? AND deadline>? AND (
+                            state IN ('queued','handoff')
+                            OR (state='delivered' AND target!='muse' AND grok_cli_delivery=0
+                                AND muse_push=0 AND grok_push=0)
+                        )""", (target, now)).fetchone()[0]
+                    if count >= self.queue_limit:
+                        raise Rejected("queue_full", 429)
+                    muse_push = 1 if (source == "muse" and self.muse_enabled) else 0
+                    grok_push = 1 if (source == "grok" and self.grok_cli_enabled) else 0
+                    grok_cli_delivery = 1 if (target == "grok" and self.grok_cli_enabled) else 0
+                    grok_target = self.grok_cli_target if grok_push else None
+                    db.execute("""INSERT INTO route_requests
+                        (id,source,target,text,reply_to,grok_id,reply_token,created,next_attempt,deadline,
+                         muse_push,grok_push,grok_cli_delivery,grok_target)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                        request_id, source, target, text, reply_to,
+                        secrets.token_hex(16) if (target == "grok" and not grok_cli_delivery) else None,
+                        secrets.token_hex(16) if target == "dot" else None,
+                        now, now, now + self.delivery_seconds,
+                        muse_push, grok_push, grok_cli_delivery, grok_target,
+                    ))
+                    if target == "muse":
+                        self._queue_muse_outbox(
+                            db, kind="request", request_id=request_id, source=source,
+                            text=text, reply_to=reply_to, now=now, deadline=now + self.delivery_seconds,
+                        )
+                    elif grok_cli_delivery:
+                        self._queue_grok_outbox(
+                            db, kind="request", request_id=request_id, source=source,
+                            text=text, reply_to=reply_to, now=now, deadline=now + self.delivery_seconds,
+                        )
+        if saved_reply is not None:
+            self.notify()
+            return saved_reply
         if not row:
-            LOG.info("route_queued request=%s source=%s target=%s muse_push=%s",
-                     request_id, source, target, bool(muse_push))
+            LOG.info("route_queued request=%s source=%s target=%s muse_push=%s grok_push=%s grok_cli=%s",
+                     request_id, source, target, bool(muse_push), bool(grok_push), bool(grok_cli_delivery))
             response = {"request_id": request_id, "state": "queued"}
             if muse_push:
                 response["delivery"] = "muse_gadget"
+            elif grok_push:
+                response["delivery"] = "grok_cli"
             return response
         return {**self.snapshot(row), "duplicate": True}
 
@@ -291,11 +594,36 @@ class Router:
             return "failed"
         return row["state"]
 
+    def _grok_delivery_state(self, request_id):
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT state, deadline, next_attempt FROM grok_outbox
+                WHERE request_id=? AND kind IN ('reply','notice')
+                ORDER BY kind='notice', created DESC LIMIT 1""", (request_id,)).fetchone()
+        if not row:
+            return None
+        now = self.now()
+        if row["state"] == "sending":
+            if row["next_attempt"] <= now and row["deadline"] <= now:
+                return "failed"
+            return "sending"
+        if row["state"] in ("queued", "uncertain") and row["deadline"] <= now:
+            return "failed"
+        return row["state"]
+
+    def _grok_request_outbox_state(self, request_id):
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT state, next_attempt FROM grok_outbox
+                WHERE request_id=? AND kind='request'""", (request_id,)).fetchone()
+        if not row:
+            return None, None
+        return row["state"], row["next_attempt"]
+
     def snapshot(self, row):
         state = row["state"]
         result = {"request_id": row["id"], "state": state}
         observed_at = self.now()
         push_only = bool(row["source"] == "muse" and row["muse_push"] and self.muse_enabled)
+        grok_push_only = self._can_push_grok(row)
         if state in ("handoff", "forwarded"):
             try:
                 legacy = self.grok_view(row["grok_id"])
@@ -340,24 +668,55 @@ class Router:
         if state == "answered":
             result.update(reply=row["reply"], kind=row["kind"])
         elif state in PENDING and row["deadline"] <= observed_at and not (
-            state == "delivered" and (row["target"] == "muse" or row["muse_push"])
+            state == "delivered" and (
+                row["target"] == "muse" or row["grok_cli_delivery"]
+                or row["muse_push"] or row["grok_push"]
+            )
         ):
-            result.update(state="expired")
+            if state == "queued" and row["grok_cli_delivery"]:
+                box_state, box_next = self._grok_request_outbox_state(row["id"])
+                if box_state == "sending" and box_next is not None and box_next > observed_at:
+                    # Keep in-flight sending requests open until their send attempt settles
+                    # so confirmed deliveries just past deadline never violate monotonicity.
+                    pass
+                elif box_state in ("uncertain", "sending"):
+                    result.update(state="delivery_failed", error="grok_delivery_unknown")
+                else:
+                    result.update(state="expired")
+            else:
+                result.update(state="expired")
         if row["error"]:
             result["error"] = row["error"]
-        return self._project_muse_push(result, row["id"]) if push_only else result
+        if push_only:
+            return self._project_muse_push(result, row["id"])
+        if grok_push_only:
+            return self._project_grok_push(result, row["id"])
+        return result
 
     def _project_muse_push(self, result, request_id):
         outbox_state = self._muse_delivery_state(request_id)
-        # Strict mutual exclusion while SDK push is active/succeeded.
-        # Only expose `reply` over recover/GET as a fallback once SDK push terminally failed.
-        if outbox_state == "failed":
-            projected = dict(result)
-        else:
+        # Strict mutual exclusion only when an actual SDK push record exists and has not failed.
+        # Replies saved while SDK was disabled (outbox_state is None) or after push failure stay readable.
+        if outbox_state in ("queued", "delivered"):
             projected = {key: value for key, value in result.items() if key != "reply"}
+        else:
+            projected = dict(result)
         projected["delivery"] = "muse_gadget"
         if outbox_state is not None:
             projected["muse_delivery"] = outbox_state
+        return projected
+
+    def _project_grok_push(self, result, request_id):
+        outbox_state = self._grok_delivery_state(request_id)
+        # Strict mutual exclusion only when an actual CLI push record exists and has not failed.
+        # Replies saved while CLI was disabled (outbox_state is None) or after push failure stay readable.
+        if outbox_state in ("queued", "sending", "uncertain", "delivered"):
+            projected = {key: value for key, value in result.items() if key != "reply"}
+        else:
+            projected = dict(result)
+        projected["delivery"] = "grok_cli"
+        if outbox_state is not None:
+            projected["grok_delivery"] = outbox_state
         return projected
 
     def result(self, source, request_id, wait_seconds=0):
@@ -380,10 +739,10 @@ class Router:
             with closing(self.connect()) as db:
                 row = db.execute("SELECT * FROM route_requests WHERE id=? AND source=?",
                                  (request_id, source)).fetchone()
-                if row is None and source == "muse":
+                if row is None and source in ("muse", "grok"):
                     reply_row = db.execute(
-                        "SELECT id FROM route_requests WHERE target='muse' AND reply_request_id=?",
-                        (request_id,),
+                        "SELECT id FROM route_requests WHERE target=? AND reply_request_id=?",
+                        (source, request_id),
                     ).fetchone()
                     if reply_row is not None:
                         return {"request_id": request_id, "reply_to": reply_row["id"], "state": "reply_saved"}
@@ -391,7 +750,8 @@ class Router:
                 raise Rejected("request_not_found", 404)
             result = self.snapshot(row)
             remaining = end - time.monotonic()
-            if result.get("delivery") == "muse_gadget" or result["state"] not in PENDING or remaining <= 0:
+            if (result.get("delivery") in ("muse_gadget", "grok_cli")
+                    or result["state"] not in PENDING or remaining <= 0):
                 return result
             time.sleep(min(0.25, remaining))
 
@@ -399,8 +759,9 @@ class Router:
         now = self.now()
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._recover_expired_sending(db, now)
             if self.muse_enabled:
-                # Only notify on undelivered Dot requests that missed their delivery window;
+                # Only notify on undelivered requests that missed their delivery window;
                 # delivered async requests stay open for late replies without timeout nags.
                 expiring_dot = db.execute("""SELECT id FROM route_requests
                     WHERE source='muse' AND target='dot' AND muse_push=1
@@ -412,10 +773,71 @@ class Router:
                         text="原委托在有效期内未能投递给 Dot（订阅可能离线），请按需重试。",
                         now=now, deadline=self._reply_deadline(now),
                     )
+            if self.grok_cli_enabled:
+                expiring_grok_dot = db.execute("""SELECT id, source, grok_push, grok_target FROM route_requests
+                    WHERE source='grok' AND target='dot' AND grok_push=1
+                    AND state='queued' AND deadline<=?""", (now,)).fetchall()
+                for row in expiring_grok_dot:
+                    if self._can_push_grok(row):
+                        self._queue_grok_outbox(
+                            db, kind="notice", request_id=row["id"], source="dot",
+                            reply_kind="expired",
+                            text="原委托在有效期内未能投递给 Dot（订阅可能离线），请按需重试。",
+                            now=now, deadline=self._grok_reply_deadline(now),
+                        )
+                expiring_grok_muse = db.execute("""SELECT id, source, grok_push, grok_target FROM route_requests
+                    WHERE source='grok' AND target='muse' AND grok_push=1
+                    AND state='queued' AND deadline<=?""", (now,)).fetchall()
+                for row in expiring_grok_muse:
+                    if self._can_push_grok(row):
+                        self._queue_grok_outbox(
+                            db, kind="notice", request_id=row["id"], source="muse",
+                            reply_kind="expired",
+                            text="原委托在有效期内未能投递给 Muse（设备可能离线），请按需重试。",
+                            now=now, deadline=self._grok_reply_deadline(now),
+                        )
+            expiring_grok_outbox = db.execute("""SELECT id, kind, request_id, source, state, last_error
+                FROM grok_outbox
+                WHERE state IN ('queued','uncertain') AND deadline<=?""", (now,)).fetchall()
+            expired_grok_outbox = 0
+            for item in expiring_grok_outbox:
+                is_uncertain = item["state"] == "uncertain"
+                reason = item["last_error"] or ("delivery_unknown" if is_uncertain else "delivery_expired")
+                db.execute("UPDATE grok_outbox SET state='failed', last_error=? WHERE id=?", (reason, item["id"]))
+                expired_grok_outbox += 1
+                if item["kind"] == "request":
+                    if is_uncertain:
+                        updated = db.execute("""UPDATE route_requests
+                            SET state='delivery_failed', error='grok_delivery_unknown'
+                            WHERE id=? AND state='queued'""", (item["request_id"],))
+                    else:
+                        updated = db.execute("""UPDATE route_requests
+                            SET state='expired'
+                            WHERE id=? AND state='queued'""", (item["request_id"],))
+                    if updated.rowcount:
+                        notice_text = (
+                            "原委托发往 Grok Bot 的送达状态未确认（可能超时或中断），请核对后再决定是否重试。"
+                            if is_uncertain else
+                            "原委托在有效期内未能投递给 Grok Bot，请按需重试。"
+                        )
+                        self._notify_muse_grok_cli_failure(
+                            db, item, reply_kind="failed" if is_uncertain else "expired",
+                            text=notice_text, now=now,
+                        )
+            if expired_grok_outbox:
+                self._record_grok_cli_error(db, "delivery_expired", now)
             expired = db.execute("""UPDATE route_requests SET state='expired'
                 WHERE deadline<=?
-                  AND (state='queued' OR (state='delivered' AND target!='muse' AND muse_push=0))""",
-                (now,)).rowcount
+                  AND (state='queued' OR (
+                      state='delivered' AND target!='muse' AND grok_cli_delivery=0
+                      AND muse_push=0 AND grok_push=0
+                  ))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM grok_outbox b
+                      WHERE b.kind='request' AND b.request_id=route_requests.id
+                        AND b.state='sending' AND b.next_attempt>?
+                  )""",
+                (now, now)).rowcount
             expired_outbox = db.execute("""UPDATE muse_outbox
                 SET state='failed', last_error=coalesce(last_error, 'delivery_expired')
                 WHERE state='queued' AND deadline<=?""", (now,)).rowcount
@@ -425,6 +847,8 @@ class Router:
             LOG.warning("route_expired count=%s", expired)
         if expired_outbox:
             LOG.warning("muse_outbox_expired count=%s", expired_outbox)
+        if expired_grok_outbox:
+            LOG.warning("grok_cli_outbox_expired count=%s", expired_grok_outbox)
 
     def claim_dot(self):
         now = self.now()
@@ -456,7 +880,7 @@ class Router:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = self.now()
-            row = db.execute("SELECT source,muse_push,attempts,state,deadline FROM route_requests WHERE id=? AND target='dot'",
+            row = db.execute("SELECT source,muse_push,grok_push,grok_target,attempts,state,deadline FROM route_requests WHERE id=? AND target='dot'",
                              (request_id,)).fetchone()
             if not row or not row["attempts"] or row["state"] != "queued":
                 return
@@ -467,6 +891,12 @@ class Router:
                         db, kind="notice", request_id=request_id, source="dot", reply_kind="expired",
                         text="原委托在有效期内未能投递给 Dot（订阅可能离线），请按需重试。",
                         now=now, deadline=self._reply_deadline(now),
+                    )
+                if self._can_push_grok(row):
+                    self._queue_grok_outbox(
+                        db, kind="notice", request_id=request_id, source="dot", reply_kind="expired",
+                        text="原委托在有效期内未能投递给 Dot（订阅可能离线），请按需重试。",
+                        now=now, deadline=self._grok_reply_deadline(now),
                     )
                 return
             if outcome == "accepted":
@@ -487,6 +917,12 @@ class Router:
                         text="原委托未能送达 Dot（原因：dot_delivery_failed），请按需重试。",
                         now=now, deadline=self._reply_deadline(now),
                     )
+                if self._can_push_grok(row):
+                    self._queue_grok_outbox(
+                        db, kind="notice", request_id=request_id, source="dot", reply_kind="failed",
+                        text="原委托未能送达 Dot（原因：dot_delivery_failed），请按需重试。",
+                        now=now, deadline=self._grok_reply_deadline(now),
+                    )
         LOG.info("dot_delivery request=%s outcome=%s", request_id, outcome)
 
     def answer_dot(self, request_id, reply_token, reply):
@@ -503,8 +939,10 @@ class Router:
             if not duplicate:
                 now = self.now()
                 push_to_muse = bool(self.muse_enabled and row["source"] == "muse" and row["muse_push"])
+                push_to_grok = self._can_push_grok(row)
                 async_delivered = bool(
-                    row["source"] == "muse" and row["muse_push"]
+                    ((row["source"] == "muse" and row["muse_push"])
+                     or (row["source"] == "grok" and row["grok_push"]))
                     and row["state"] in ("delivered", "expired") and row["delivered_at"] is not None
                 )
                 on_time = row["state"] in PENDING and row["deadline"] > now
@@ -513,21 +951,28 @@ class Router:
                 if on_time:
                     updated = db.execute("""
                         UPDATE route_requests SET state='answered',reply=?,kind='answer',error=NULL,
-                               muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END
+                               muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END,
+                               grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END
                         WHERE id=? AND state IN ('queued','delivered') AND deadline>?
-                    """, (reply, 1 if push_to_muse else 0, request_id, now))
+                    """, (reply, 1 if push_to_muse else 0, 1 if push_to_grok else 0, request_id, now))
                 else:
                     updated = db.execute("""
                         UPDATE route_requests SET state='answered',reply=?,kind='answer',error=NULL,
-                               muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END
+                               muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END,
+                               grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END
                         WHERE id=? AND state IN ('delivered','expired') AND reply IS NULL
-                    """, (reply, 1 if push_to_muse else 0, request_id))
+                    """, (reply, 1 if push_to_muse else 0, 1 if push_to_grok else 0, request_id))
                 if not updated.rowcount:
                     raise Rejected("request_closed")
                 if push_to_muse:
                     self._queue_muse_outbox(
                         db, kind="reply", request_id=request_id, source="dot",
                         reply_kind="answer", text=reply, now=now, deadline=self._reply_deadline(now),
+                    )
+                if push_to_grok:
+                    self._queue_grok_outbox(
+                        db, kind="reply", request_id=request_id, source="dot",
+                        reply_kind="answer", text=reply, now=now, deadline=self._grok_reply_deadline(now),
                     )
         LOG.info("dot_answered request=%s duplicate=%s", request_id, duplicate)
         return {"request_id": request_id, "state": "answered", "duplicate": duplicate}
@@ -677,9 +1122,19 @@ class Router:
                 reason = error or "delivery_expired"
                 db.execute("UPDATE muse_outbox SET state='failed', last_error=? WHERE id=?",
                            (reason, outbox_id))
-                db.execute("""UPDATE route_requests SET state='expired'
+                updated = db.execute("""UPDATE route_requests SET state='expired'
                     WHERE id=? AND state='queued'""", (row["request_id"],))
                 self._record_muse_error(db, reason, now)
+                if updated.rowcount and row["source"] == "grok":
+                    req_row = db.execute("SELECT source, grok_push, grok_target FROM route_requests WHERE id=?",
+                                         (row["request_id"],)).fetchone()
+                    if req_row and self._can_push_grok(req_row):
+                        self._queue_grok_outbox(
+                            db, kind="notice", request_id=row["request_id"], source="muse",
+                            reply_kind="expired",
+                            text="原委托在有效期内未能投递给 Muse（设备可能离线），请按需重试。",
+                            now=now, deadline=self._grok_reply_deadline(now),
+                        )
                 return "failed", reason
             if outcome == "accepted":
                 db.execute("""UPDATE muse_outbox
@@ -719,9 +1174,19 @@ class Router:
                            (reason, outbox_id))
                 self._record_muse_error(db, reason, now)
                 if row["kind"] == "request":
-                    db.execute("""UPDATE route_requests
+                    updated = db.execute("""UPDATE route_requests
                         SET state='delivery_failed', error='muse_delivery_failed'
                         WHERE id=? AND state='queued'""", (row["request_id"],))
+                    if updated.rowcount and row["source"] == "grok":
+                        req_row = db.execute("SELECT source, grok_push, grok_target FROM route_requests WHERE id=?",
+                                             (row["request_id"],)).fetchone()
+                        if req_row and self._can_push_grok(req_row):
+                            self._queue_grok_outbox(
+                                db, kind="notice", request_id=row["request_id"], source="muse",
+                                reply_kind="failed",
+                                text=f"原委托未能送达 Muse（原因：{reason}），请按需重试。",
+                                now=now, deadline=self._grok_reply_deadline(now),
+                            )
                 effective, effective_error = "failed", reason
         if ack_target is not None:
             target_outbox_id, target_grok_id, target_result_id = ack_target
@@ -748,14 +1213,320 @@ class Router:
             "last_delivered_at": status["last_delivered_at"] if status else None,
         }
 
+    def claim_grok_cli(self, *, target=None):
+        now = self.now()
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_expired_sending(db, now)
+            if target is not None:
+                if GROK_UUID.fullmatch(target):
+                    row = db.execute("""SELECT * FROM grok_outbox
+                        WHERE state='queued' AND deadline>? AND next_attempt<=?
+                          AND (target IS NULL OR lower(target)=lower(?))
+                        ORDER BY created, rowid LIMIT 1""", (now, now, target)).fetchone()
+                else:
+                    row = db.execute("""SELECT * FROM grok_outbox
+                        WHERE state='queued' AND deadline>? AND next_attempt<=?
+                          AND (target IS NULL OR target=?)
+                        ORDER BY created, rowid LIMIT 1""", (now, now, target)).fetchone()
+            else:
+                row = db.execute("""SELECT * FROM grok_outbox
+                    WHERE state='queued' AND deadline>? AND next_attempt<=?
+                    ORDER BY created, rowid LIMIT 1""", (now, now)).fetchone()
+            if row is None:
+                return None
+            attempts = row["attempts"] + 1
+            db.execute("UPDATE grok_outbox SET state='sending', attempts=?, next_attempt=? WHERE id=?",
+                       (attempts, now + GROK_CLAIM_LEASE_SECONDS, row["id"]))
+            if row["kind"] == "request":
+                db.execute("UPDATE route_requests SET attempts=attempts+1 WHERE id=?", (row["request_id"],))
+            return {**dict(row), "state": "sending", "attempts": attempts}
+
+    def claim_grok_cli_reconcile(self, *, target=None):
+        now = self.now()
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_expired_sending(db, now)
+            if target is not None:
+                if GROK_UUID.fullmatch(target):
+                    row = db.execute("""SELECT * FROM grok_outbox
+                        WHERE state='uncertain' AND deadline>? AND next_attempt<=?
+                          AND (target IS NULL OR lower(target)=lower(?))
+                        ORDER BY next_attempt, created, rowid LIMIT 1""", (now, now, target)).fetchone()
+                else:
+                    row = db.execute("""SELECT * FROM grok_outbox
+                        WHERE state='uncertain' AND deadline>? AND next_attempt<=?
+                          AND (target IS NULL OR target=?)
+                        ORDER BY next_attempt, created, rowid LIMIT 1""", (now, now, target)).fetchone()
+            else:
+                row = db.execute("""SELECT * FROM grok_outbox
+                    WHERE state='uncertain' AND deadline>? AND next_attempt<=?
+                    ORDER BY next_attempt, created, rowid LIMIT 1""", (now, now)).fetchone()
+            if row is None:
+                return None
+            reconcile_attempts = row["reconcile_attempts"] + 1
+            db.execute("UPDATE grok_outbox SET reconcile_attempts=?, next_attempt=? WHERE id=?",
+                       (reconcile_attempts, now + GROK_RECONCILE_LEASE_SECONDS, row["id"]))
+            return {**dict(row), "reconcile_attempts": reconcile_attempts}
+
+    @staticmethod
+    def _record_grok_cli_error(db, error, now):
+        db.execute("""INSERT INTO grok_cli_status (slot, last_error, last_error_at)
+            VALUES (1, ?, ?)
+            ON CONFLICT(slot) DO UPDATE SET last_error=excluded.last_error, last_error_at=excluded.last_error_at""",
+            (error, now))
+
+    @staticmethod
+    def _record_grok_cli_delivered(db, now):
+        db.execute("""INSERT INTO grok_cli_status (slot, last_delivered_at)
+            VALUES (1, ?)
+            ON CONFLICT(slot) DO UPDATE SET last_delivered_at=excluded.last_delivered_at""",
+            (now,))
+
+    def record_grok_cli_probe(self, *, connected, bot_name=None, error=None):
+        now = self.now()
+        with closing(self.connect()) as db, db:
+            db.execute("""INSERT INTO grok_cli_status
+                (slot, enabled, target, command, probe_connected, probe_bot_name, probe_error, probe_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slot) DO UPDATE SET
+                    probe_connected=excluded.probe_connected,
+                    probe_bot_name=CASE WHEN excluded.probe_connected=1
+                        THEN coalesce(excluded.probe_bot_name, grok_cli_status.probe_bot_name)
+                        ELSE excluded.probe_bot_name END,
+                    probe_error=excluded.probe_error,
+                    probe_at=excluded.probe_at""", (
+                1 if self.grok_cli_enabled else 0,
+                self.grok_cli_target,
+                self.grok_cli_command,
+                1 if connected else 0,
+                bot_name,
+                error,
+                now,
+            ))
+
+    def _notify_muse_grok_cli_failure(self, db, row, *, reply_kind, text, now):
+        if not (self.muse_enabled and row["source"] == "muse"):
+            return
+        req_row = db.execute("SELECT muse_push FROM route_requests WHERE id=?", (row["request_id"],)).fetchone()
+        if req_row and req_row["muse_push"]:
+            self._queue_muse_outbox(
+                db, kind="notice", request_id=row["request_id"], source="grok",
+                reply_kind=reply_kind, text=text, now=now, deadline=self._reply_deadline(now),
+            )
+
+    def grok_cli_delivery(self, outbox_id, outcome, *, message_id=None, error=None):
+        effective = outcome
+        effective_error = error
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.now()
+            row = db.execute("SELECT * FROM grok_outbox WHERE id=?", (outbox_id,)).fetchone()
+            if not row or not row["attempts"] or row["state"] != "sending":
+                return None, None
+            if outcome == "accepted":
+                within_settlement = (
+                    row["kind"] != "request" or row["deadline"] > now or row["next_attempt"] > now
+                )
+                if within_settlement:
+                    db.execute("""UPDATE grok_outbox
+                        SET state='delivered', delivered_at=?, grok_message_id=?, last_error=NULL, offline_attempts=0
+                        WHERE id=?""", (now, message_id, outbox_id))
+                    self._record_grok_cli_delivered(db, now)
+                    if row["kind"] == "request":
+                        db.execute("""UPDATE route_requests
+                            SET state='delivered', delivered_at=?
+                            WHERE id=? AND state='queued'""",
+                            (now, row["request_id"]))
+                    return "accepted", None
+                reason = "delivery_expired_after_send"
+                db.execute("""UPDATE grok_outbox
+                    SET state='failed', last_error=?, grok_message_id=coalesce(?, grok_message_id)
+                    WHERE id=?""", (reason, message_id, outbox_id))
+                updated = db.execute("""UPDATE route_requests
+                    SET state='delivery_failed', error='grok_delivery_unknown'
+                    WHERE id=? AND state='queued'""", (row["request_id"],))
+                self._record_grok_cli_error(db, reason, now)
+                if updated.rowcount:
+                    self._notify_muse_grok_cli_failure(
+                        db, row, reply_kind="failed",
+                        text="原委托在截止时间后才确认送达 Grok Bot 主对话，当前委托已关闭；请先核对主对话进展，勿直接重发。",
+                        now=now,
+                    )
+                return "failed", reason
+            if row["kind"] == "request" and row["deadline"] <= now:
+                is_unknown = outcome == "unknown"
+                is_permanent = outcome == "failed"
+                reason = error or (
+                    "delivery_unknown" if is_unknown else
+                    "grok_cli_delivery_failed" if is_permanent else "delivery_expired"
+                )
+                db.execute("UPDATE grok_outbox SET state='failed', last_error=?, grok_message_id=coalesce(?, grok_message_id) WHERE id=?",
+                           (reason, message_id, outbox_id))
+                if is_unknown:
+                    updated = db.execute("""UPDATE route_requests SET state='delivery_failed', error='grok_delivery_unknown'
+                        WHERE id=? AND state='queued'""", (row["request_id"],))
+                    notice_kind = "failed"
+                    notice_text = "原委托发往 Grok Bot 的送达状态未确认（可能超时或中断），请核对后再决定是否重试。"
+                elif is_permanent:
+                    updated = db.execute("""UPDATE route_requests SET state='delivery_failed', error='grok_cli_delivery_failed'
+                        WHERE id=? AND state='queued'""", (row["request_id"],))
+                    notice_kind = "failed"
+                    notice_text = f"原委托未能送达 Grok Bot（原因：{reason}），请按需重试。"
+                else:
+                    updated = db.execute("""UPDATE route_requests SET state='expired'
+                        WHERE id=? AND state='queued'""", (row["request_id"],))
+                    notice_kind = "expired"
+                    notice_text = "原委托在有效期内未能投递给 Grok Bot，请按需重试。"
+                self._record_grok_cli_error(db, reason, now)
+                if updated.rowcount:
+                    self._notify_muse_grok_cli_failure(
+                        db, row, reply_kind=notice_kind, text=notice_text, now=now,
+                    )
+                return "failed", reason
+            if outcome == "unknown":
+                reason = error or "delivery_unknown"
+                if row["deadline"] > now:
+                    # Never resend blindly on unknown delivery; move to read-only thread reconciliation.
+                    db.execute("""UPDATE grok_outbox
+                        SET state='uncertain', reconcile_attempts=0, next_attempt=?, last_error=?
+                        WHERE id=?""", (now + 5, reason, outbox_id))
+                    self._record_grok_cli_error(db, reason, now)
+                    effective, effective_error = "uncertain", reason
+                else:
+                    db.execute("UPDATE grok_outbox SET state='failed', last_error=? WHERE id=?",
+                               (reason, outbox_id))
+                    self._record_grok_cli_error(db, reason, now)
+                    effective, effective_error = "failed", reason
+            elif outcome == "offline" and row["deadline"] > now:
+                offline_attempts = row["offline_attempts"] + 1
+                delay = min(15, 2 ** min(offline_attempts, 4))
+                reason = error or "offline"
+                db.execute("""UPDATE grok_outbox
+                    SET state='queued', attempts=max(0, attempts-1), offline_attempts=?, next_attempt=?, last_error=?
+                    WHERE id=?""", (offline_attempts, now + delay, reason, outbox_id))
+                if row["kind"] == "request":
+                    db.execute("UPDATE route_requests SET attempts=max(0, attempts-1) WHERE id=?",
+                               (row["request_id"],))
+                self._record_grok_cli_error(db, reason, now)
+                effective, effective_error = "offline", reason
+            elif outcome == "retry" and row["attempts"] < GROK_MAX_ATTEMPTS and row["deadline"] > now:
+                delay = min(30, 2 ** min(row["attempts"], 5))
+                reason = error or "retry"
+                db.execute("""UPDATE grok_outbox
+                    SET state='queued', offline_attempts=0, next_attempt=?, last_error=?
+                    WHERE id=?""", (now + delay, reason, outbox_id))
+                self._record_grok_cli_error(db, reason, now)
+                effective, effective_error = "retry", reason
+            else:
+                reason = error or ("delivery_expired" if row["deadline"] <= now else "grok_cli_delivery_failed")
+                db.execute("UPDATE grok_outbox SET state='failed', last_error=? WHERE id=?",
+                           (reason, outbox_id))
+                self._record_grok_cli_error(db, reason, now)
+                if row["kind"] == "request":
+                    updated = db.execute("""UPDATE route_requests
+                        SET state='delivery_failed', error='grok_cli_delivery_failed'
+                        WHERE id=? AND state='queued'""", (row["request_id"],))
+                    if updated.rowcount:
+                        self._notify_muse_grok_cli_failure(
+                            db, row, reply_kind="failed",
+                            text=f"原委托未能送达 Grok Bot（原因：{reason}），请按需重试。",
+                            now=now,
+                        )
+                effective, effective_error = "failed", reason
+        return effective, effective_error
+
+    def grok_cli_reconcile(self, outbox_id, state, *, message_id=None, error=None):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.now()
+            row = db.execute("SELECT * FROM grok_outbox WHERE id=?", (outbox_id,)).fetchone()
+            if not row or row["state"] != "uncertain":
+                return None, None
+            if state == "found":
+                if row["kind"] == "request" and row["deadline"] <= now:
+                    reason = "delivery_expired_after_send"
+                    db.execute("UPDATE grok_outbox SET state='failed', last_error=?, grok_message_id=? WHERE id=?",
+                               (reason, message_id, outbox_id))
+                    updated = db.execute("""UPDATE route_requests
+                        SET state='delivery_failed', error='grok_delivery_unknown'
+                        WHERE id=? AND state='queued'""", (row["request_id"],))
+                    self._record_grok_cli_error(db, reason, now)
+                    if updated.rowcount:
+                        self._notify_muse_grok_cli_failure(
+                            db, row, reply_kind="failed",
+                            text="原委托在截止时间后才确认送达 Grok Bot 主对话，当前委托已关闭；请先核对主对话进展，勿直接重发。",
+                            now=now,
+                        )
+                    return "failed", reason
+                db.execute("""UPDATE grok_outbox
+                    SET state='delivered', delivered_at=?, grok_message_id=?, last_error=NULL
+                    WHERE id=?""", (now, message_id, outbox_id))
+                self._record_grok_cli_delivered(db, now)
+                if row["kind"] == "request":
+                    db.execute("""UPDATE route_requests
+                        SET state='delivered', delivered_at=?
+                        WHERE id=? AND state='queued' AND deadline>?""",
+                        (now, row["request_id"], now))
+                return "accepted", None
+            reason = error or row["last_error"] or "delivery_unknown"
+            if row["deadline"] <= now:
+                db.execute("UPDATE grok_outbox SET state='failed', last_error=? WHERE id=?",
+                           (reason, outbox_id))
+                self._record_grok_cli_error(db, reason, now)
+                if row["kind"] == "request":
+                    updated = db.execute("""UPDATE route_requests
+                        SET state='delivery_failed', error='grok_delivery_unknown'
+                        WHERE id=? AND state='queued'""", (row["request_id"],))
+                    if updated.rowcount:
+                        self._notify_muse_grok_cli_failure(
+                            db, row, reply_kind="failed",
+                            text="原委托发往 Grok Bot 的送达状态未确认（可能超时或中断），请核对后再决定是否重试。",
+                            now=now,
+                        )
+                return "failed", reason
+            delay = min(60, 5 * (2 ** min(max(0, row["reconcile_attempts"] - 1), 4)))
+            db.execute("UPDATE grok_outbox SET next_attempt=?, last_error=? WHERE id=?",
+                       (now + delay, reason, outbox_id))
+            if error:
+                self._record_grok_cli_error(db, error, now)
+            return "uncertain", reason
+
+    def grok_cli_queue_health(self):
+        now = self.now()
+        with closing(self.connect()) as db:
+            queue = db.execute("""SELECT
+                    sum(CASE WHEN state IN ('queued','sending') THEN 1 ELSE 0 END) AS queued,
+                    sum(CASE WHEN state='uncertain' THEN 1 ELSE 0 END) AS uncertain,
+                    min(created) AS oldest
+                FROM grok_outbox
+                WHERE (state IN ('queued','uncertain') AND deadline>?)
+                   OR (state='sending' AND (deadline>? OR next_attempt>?))""", (now, now, now)).fetchone()
+            status = db.execute(
+                "SELECT last_error, last_error_at, last_delivered_at FROM grok_cli_status WHERE slot=1"
+            ).fetchone()
+        return {
+            "queued": queue["queued"] or 0,
+            "uncertain": queue["uncertain"] or 0,
+            "oldest_seconds": int(max(0, now - queue["oldest"])) if queue["oldest"] is not None else None,
+            "last_error": status["last_error"] if status else None,
+            "last_error_at": status["last_error_at"] if status else None,
+            "last_delivered_at": status["last_delivered_at"] if status else None,
+        }
+
     def dispatch_grok(self):
         now = self.now()
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("""SELECT q.*,parent.grok_id AS grok_parent FROM route_requests q
                 LEFT JOIN route_requests parent ON parent.id=q.reply_to
-                WHERE q.target='grok' AND (q.state='handoff' OR (q.state='queued' AND q.deadline>?
-                AND q.next_attempt<=? AND (q.reply_to IS NULL OR parent.state IN ('forwarded','answered'))))
+                WHERE q.target='grok' AND q.grok_cli_delivery=0 AND q.grok_id IS NOT NULL
+                  AND (q.state='handoff' OR (q.state='queued' AND q.deadline>?
+                  AND q.next_attempt<=? AND (
+                      q.reply_to IS NULL
+                      OR parent.state IN ('forwarded','answered')
+                      OR (parent.grok_cli_delivery=1 AND parent.state='delivered')
+                  )))
                 ORDER BY q.state!='handoff',q.created,q.rowid LIMIT 1""", (now, now)).fetchone()
             if row is None:
                 return
@@ -810,10 +1581,24 @@ class Router:
         now = self.now()
         with closing(self.connect()) as db:
             rows = db.execute("""SELECT target,count(*) AS queued,min(created) AS oldest
-                FROM route_requests WHERE target IN ('dot','grok') AND state IN ('queued','handoff') AND deadline>?
+                FROM route_requests
+                WHERE ((target='dot' AND state IN ('queued','handoff'))
+                       OR (target='grok' AND grok_cli_delivery=0 AND state IN ('queued','handoff')))
+                  AND deadline>?
                 GROUP BY target""", (now,)).fetchall()
             queues = {row["target"]: {"queued": row["queued"], "oldest_seconds": int(max(0, now - row["oldest"]))}
                       for row in rows}
+            if self.grok_cli_enabled:
+                grok_box = db.execute("""SELECT count(*) AS queued, min(created) AS oldest
+                    FROM grok_outbox
+                    WHERE (state IN ('queued','uncertain') AND deadline>?)
+                       OR (state='sending' AND (deadline>? OR next_attempt>?))""", (now, now, now)).fetchone()
+                if grok_box["queued"]:
+                    existing = queues.get("grok")
+                    total = (existing["queued"] if existing else 0) + grok_box["queued"]
+                    box_age = int(max(0, now - grok_box["oldest"]))
+                    oldest_age = max(existing["oldest_seconds"], box_age) if existing else box_age
+                    queues["grok"] = {"queued": total, "oldest_seconds": oldest_age}
             if self.muse_enabled:
                 muse = db.execute("""SELECT count(*) AS queued, min(created) AS oldest
                     FROM muse_outbox WHERE state='queued' AND deadline>?""", (now,)).fetchone()

@@ -98,7 +98,7 @@ def validate(body, required, optional):
 
 
 class Bridge:
-    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None, muse=None):
+    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None, muse=None, grok_cli=None):
         self.cfg = cfg
         self.db = ledger
         self.status = status
@@ -109,6 +109,7 @@ class Bridge:
         self.router = router
         self.dot = dot
         self.muse = muse
+        self.grok_cli = grok_cli
         self.routed_waiters = threading.BoundedSemaphore(12)
 
     def notify(self):
@@ -291,6 +292,11 @@ class Bridge:
             return {"enabled": False}
         return self.muse.health()
 
+    def grok_cli_health(self):
+        if self.grok_cli is None:
+            return {"enabled": False}
+        return self.grok_cli.health()
+
     def route_worker(self, target):
         warned = None
         next_check = 0
@@ -319,6 +325,17 @@ class Bridge:
                                 LOG.warning("muse_gadget_unavailable")
                             warned = online
                         next_check = now + 5
+                elif target == "grok_cli":
+                    self.grok_cli.dispatch()
+                    if time.monotonic() >= next_check:
+                        online = bool(self.grok_cli.probe_status(force=True).get("connected"))
+                        if online != warned:
+                            if online:
+                                LOG.info("grok_cli_available")
+                            else:
+                                LOG.warning("grok_cli_unavailable")
+                            warned = online
+                        next_check = time.monotonic() + 30
                 else:
                     self.router.dispatch_grok()
                     if now >= next_check:
@@ -328,6 +345,8 @@ class Bridge:
                         next_check = now + 5
             except sqlite3.Error:
                 LOG.exception("route_storage_error target=%s", target)
+            except Exception:
+                LOG.exception("route_worker_error target=%s", target)
             self.stop.wait(0.5)
 
     def handle(self, path, token, body):
@@ -365,6 +384,9 @@ class Bridge:
             if self.muse is not None:
                 # Enforce strict mutual exclusion between SDK async-push mode and legacy v1 sync-poll submit.
                 raise Rejected("muse_gadget_mode_active", 409)
+            if self.grok_cli is not None:
+                # Enforce strict mutual exclusion between Grok CLI mode and legacy v1 Webhook submit.
+                raise Rejected("grok_cli_mode_active", 409)
             result = self.db.submit(body["request_id"], body["text"], body.get("reply_to"), body.get("wait_id"))
         elif action == "answer":
             result = self.db.answer(wake, token, owner, body["result_id"], body["request_id"],
@@ -417,7 +439,8 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                     source = self.routed_identity()
                     if self.path == "/v2/health":
                         value = {"state": "ready", "queues": bridge.router.health(),
-                                 "dot": bridge.dot.health(), "muse_gadget": bridge.muse_health()}
+                                 "dot": bridge.dot.health(), "muse_gadget": bridge.muse_health(),
+                                 "grok_cli": bridge.grok_cli_health()}
                     else:
                         match = ROUTED_RESULT.fullmatch(self.path)
                         if not match:
@@ -601,6 +624,25 @@ def load(path):
             raise ValueError("invalid_muse_gadget_socket")
         if enabled and "dot_mcp_key" not in cfg:
             raise ValueError("muse_gadget_requires_routing")
+    grok_cli = cfg.get("grok_cli")
+    if grok_cli is not None:
+        from .grok_cli_adapter import valid_command, valid_target
+
+        if not isinstance(grok_cli, dict) or not grok_cli.keys() <= {"enabled", "target", "command"}:
+            raise ValueError("invalid_grok_cli")
+        enabled = grok_cli.get("enabled")
+        if type(enabled) is not bool:
+            raise ValueError("invalid_grok_cli_enabled")
+        cli_target = grok_cli.get("target")
+        if enabled and not valid_target(cli_target):
+            raise ValueError("invalid_grok_cli_target")
+        if cli_target is not None and not valid_target(cli_target):
+            raise ValueError("invalid_grok_cli_target")
+        cli_command = grok_cli.get("command")
+        if cli_command is not None and not valid_command(cli_command):
+            raise ValueError("invalid_grok_cli_command")
+        if enabled and "dot_mcp_key" not in cfg:
+            raise ValueError("grok_cli_requires_routing")
     return cfg
 
 
@@ -639,6 +681,14 @@ def main():
 
                 raw_socket = muse_cfg.get("socket")
                 muse_socket = Path(raw_socket.strip()) if isinstance(raw_socket, str) else DEFAULT_SOCKET
+            grok_cli_cfg = cfg.get("grok_cli") or {}
+            grok_cli_enabled = grok_cli_cfg.get("enabled") is True
+            grok_cli_command = None
+            if grok_cli_enabled:
+                from .grok_cli_adapter import DEFAULT_COMMAND, GrokCliAdapter
+
+                raw_command = grok_cli_cfg.get("command")
+                grok_cli_command = raw_command if isinstance(raw_command, str) else DEFAULT_COMMAND
             binding = (cfg["chat"], cfg["bot"], hashlib.sha256(dot_key.encode("ascii")).hexdigest())
             bridge.router = Router(
                 str(args.database) + ".routes", db, bridge.notify, binding=binding,
@@ -646,6 +696,9 @@ def main():
                 muse_enabled=muse_enabled,
                 muse_session_id=muse_cfg.get("session_id") if muse_enabled else None,
                 muse_socket=muse_socket,
+                grok_cli_enabled=grok_cli_enabled,
+                grok_cli_target=grok_cli_cfg.get("target") if grok_cli_enabled else None,
+                grok_cli_command=grok_cli_command,
             )
             deliver = (partial(signed_post, resolve=resolve_openai_callback)
                        if cfg.get("dot_callback_dns") == "cloudflare" else signed_post)
@@ -654,6 +707,11 @@ def main():
                 bridge.muse = MuseAdapter(
                     bridge.router, muse_cfg["session_id"],
                     socket_path=muse_socket,
+                )
+            if grok_cli_enabled:
+                bridge.grok_cli = GrokCliAdapter(
+                    bridge.router, grok_cli_cfg["target"],
+                    command=grok_cli_command,
                 )
         with make_server(bridge, args.port, args.listen, args.proxy_peer) as server:
             bridge.presence = Presence(db.path)
@@ -665,7 +723,11 @@ def main():
                 signal.signal(signum, stop)
             workers = [threading.Thread(target=bridge.worker, daemon=True)]
             if bridge.router:
-                targets = ["dot", "grok"] + (["muse"] if bridge.muse else [])
+                targets = (
+                    ["dot", "grok"]
+                    + (["muse"] if bridge.muse else [])
+                    + (["grok_cli"] if bridge.grok_cli else [])
+                )
                 workers.extend(threading.Thread(target=bridge.route_worker, args=(target,), daemon=True)
                                for target in targets)
             for worker in workers:

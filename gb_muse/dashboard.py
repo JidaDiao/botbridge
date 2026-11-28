@@ -45,8 +45,11 @@ EVENT = re.compile(
     r"status_unavailable|bridge_ready|wake_worker_storage_error|bridge_storage_error|"
     r"dot_subscription_available|dot_subscription_unavailable|route_expired|"
     r"muse_delivery_accepted|muse_delivery_failed|muse_outbox_expired|"
-    r"muse_gadget_available|muse_gadget_unavailable)\b"
+    r"muse_gadget_available|muse_gadget_unavailable|"
+    r"grok_cli_delivery_accepted|grok_cli_delivery_failed|grok_cli_delivery_uncertain|"
+    r"grok_cli_reconciled|grok_cli_outbox_expired|grok_cli_available|grok_cli_unavailable)\b"
 )
+GROK_CLI_PROBE_STALE_SECONDS = 120
 
 
 def command(*args, timeout=3, input=None):
@@ -175,14 +178,45 @@ def route_queues(path, now):
     queues = {target: {"queued": 0, "oldest_seconds": None} for target in ("dot", "grok")}
     with open_ledger(path) as db:
         db.execute("BEGIN")
-        rows = db.execute("""
-            SELECT target, count(*) AS queued, min(created) AS oldest
-            FROM route_requests
-            WHERE target IN ('dot','grok') AND state IN ('queued','handoff') AND deadline>?
-            GROUP BY target
-        """, (now,))
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        req_cols = {row[1] for row in db.execute("PRAGMA table_info(route_requests)")}
+        if "grok_cli_delivery" in req_cols:
+            rows = db.execute("""
+                SELECT target, count(*) AS queued, min(created) AS oldest
+                FROM route_requests
+                WHERE ((target='dot' AND state IN ('queued','handoff'))
+                       OR (target='grok' AND grok_cli_delivery=0 AND state IN ('queued','handoff')))
+                  AND deadline>?
+                GROUP BY target
+            """, (now,))
+        else:
+            rows = db.execute("""
+                SELECT target, count(*) AS queued, min(created) AS oldest
+                FROM route_requests
+                WHERE target IN ('dot','grok') AND state IN ('queued','handoff') AND deadline>?
+                GROUP BY target
+            """, (now,))
         for row in rows:
             queues[row["target"]] = {"queued": row["queued"], "oldest_seconds": max(0, int(now - row["oldest"]))}
+        if "grok_cli_status" in tables and "grok_outbox" in tables:
+            status_cols = {row[1] for row in db.execute("PRAGMA table_info(grok_cli_status)")}
+            if "enabled" in status_cols:
+                cli_row = db.execute("SELECT enabled FROM grok_cli_status WHERE slot=1").fetchone()
+                if cli_row and cli_row["enabled"] == 1:
+                    box = db.execute("""
+                        SELECT count(*) AS queued, min(created) AS oldest
+                        FROM grok_outbox
+                        WHERE (state IN ('queued','uncertain') AND deadline>?)
+                           OR (state='sending' AND (deadline>? OR next_attempt>?))
+                    """, (now, now, now)).fetchone()
+                    if box and box["queued"]:
+                        existing = queues["grok"]
+                        box_age = max(0, int(now - box["oldest"]))
+                        if existing["oldest_seconds"] is None:
+                            oldest = box_age
+                        else:
+                            oldest = max(existing["oldest_seconds"], box_age)
+                        queues["grok"] = {"queued": existing["queued"] + box["queued"], "oldest_seconds": oldest}
         binding = route_binding(db)
         owner = binding[2] if binding else None
     return queues, owner if isinstance(owner, str) and DOT_OWNER.fullmatch(owner) else None
@@ -322,7 +356,89 @@ def muse_gadget_status(routes_path, now, *, muse_socket=None):
     }
 
 
-def routing_status(database, now, *, muse_socket=None):
+def grok_cli_status(routes_path, now, *, service=None):
+    queued = 0
+    uncertain = 0
+    oldest_seconds = None
+    last_error = None
+    last_error_at = None
+    last_delivered_at = None
+    stored_enabled = None
+    probe_connected = None
+    probe_bot_name = None
+    probe_error = None
+    probe_at = None
+    try:
+        with open_ledger(routes_path) as db:
+            db.execute("BEGIN")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "grok_cli_status" not in tables:
+                return None
+            cols = {row[1] for row in db.execute("PRAGMA table_info(grok_cli_status)")}
+            if "enabled" not in cols:
+                return None
+            select_cols = [
+                col for col in (
+                    "enabled", "last_error", "last_error_at", "last_delivered_at",
+                    "probe_connected", "probe_bot_name", "probe_error", "probe_at",
+                )
+                if col in cols
+            ]
+            status = db.execute(f"SELECT {', '.join(select_cols)} FROM grok_cli_status WHERE slot=1").fetchone()
+            if status is None or status["enabled"] != 1:
+                return None
+            stored_enabled = status["enabled"]
+            last_error = status["last_error"] if "last_error" in cols else None
+            last_error_at = status["last_error_at"] if "last_error_at" in cols else None
+            last_delivered_at = status["last_delivered_at"] if "last_delivered_at" in cols else None
+            probe_connected = status["probe_connected"] if "probe_connected" in cols else None
+            probe_bot_name = status["probe_bot_name"] if "probe_bot_name" in cols else None
+            probe_error = status["probe_error"] if "probe_error" in cols else None
+            probe_at = status["probe_at"] if "probe_at" in cols else None
+            if "grok_outbox" in tables:
+                row = db.execute("""SELECT
+                        sum(CASE WHEN state IN ('queued','sending') THEN 1 ELSE 0 END) AS queued,
+                        sum(CASE WHEN state='uncertain' THEN 1 ELSE 0 END) AS uncertain,
+                        min(created) AS oldest
+                    FROM grok_outbox
+                    WHERE (state IN ('queued','uncertain') AND deadline>?)
+                       OR (state='sending' AND (deadline>? OR next_attempt>?))""", (now, now, now)).fetchone()
+                queued = row["queued"] or 0
+                uncertain = row["uncertain"] or 0
+                if row["oldest"] is not None:
+                    oldest_seconds = max(0, int(now - row["oldest"]))
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        return None
+    if stored_enabled != 1:
+        return None
+    service_inactive = isinstance(service, dict) and service.get("state") not in (None, "active")
+    if service_inactive:
+        connected = False
+        error = "service_inactive"
+    elif probe_at is None:
+        connected = False
+        error = probe_error or "probe_pending"
+    elif now - probe_at > GROK_CLI_PROBE_STALE_SECONDS or now - probe_at < -GROK_CLI_PROBE_STALE_SECONDS:
+        connected = False
+        error = "probe_stale"
+    else:
+        connected = bool(probe_connected)
+        error = None if connected else (probe_error or "unavailable")
+    return {
+        "connected": connected,
+        "bot_name": probe_bot_name if isinstance(probe_bot_name, str) and probe_bot_name else None,
+        "error": error,
+        "queued": queued,
+        "uncertain": uncertain,
+        "oldest_seconds": oldest_seconds,
+        "last_error": last_error,
+        "last_error_at": last_error_at,
+        "last_delivered_at": last_delivered_at,
+        "probe_at": probe_at,
+    }
+
+
+def routing_status(database, now, *, muse_socket=None, service=None):
     database = database.expanduser()
     routes_path = Path(f"{database}.routes")
     try:
@@ -337,11 +453,17 @@ def routing_status(database, now, *, muse_socket=None):
         muse = muse_gadget_status(routes_path, now, muse_socket=muse_socket)
     except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
         muse = None
-    if queues is None and dot is None and muse is None:
+    try:
+        grok_cli = grok_cli_status(routes_path, now, service=service)
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        grok_cli = None
+    if queues is None and dot is None and muse is None and grok_cli is None:
         return None
     result = {"queues": queues, "dot": dot}
     if muse is not None:
         result["muse_gadget"] = muse
+    if grok_cli is not None:
+        result["grok_cli"] = grok_cli
     return result
 
 
@@ -408,7 +530,7 @@ def snapshot(wake=None, limit=HISTORY_PAGE, *, database=DEFAULT_DATABASE, metada
     except (OSError, sqlite3.Error):
         data["ledger"] = None
         data["errors"]["ledger"] = "unavailable"
-    data["routing"] = routing_status(database, now, muse_socket=muse_socket)
+    data["routing"] = routing_status(database, now, muse_socket=muse_socket, service=data["service"])
     data["helpers"] = presence["helpers"] if presence else None
     data["helper_window"] = presence["helper_window"] if presence else None
     return data

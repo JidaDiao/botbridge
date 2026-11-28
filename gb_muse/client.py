@@ -296,7 +296,7 @@ def perform_routed(role, command, args, cfg, journal, base):
         state = result.get("state")
         if (result.get("request_id") != request_id or not isinstance(state, str)
                 or state not in ROUTED_PENDING | ROUTED_TERMINAL
-                or (state == "answered" and result.get("delivery") != "muse_gadget"
+                or (state == "answered" and result.get("delivery") not in ("muse_gadget", "grok_cli")
                     and not isinstance(result.get("reply"), str))):
             raise APIError("invalid_routed_response")
         return result
@@ -313,15 +313,21 @@ def perform_routed(role, command, args, cfg, journal, base):
         else:
             result = call(request_url, payload)
             accepted = True
-            # In Muse Gadget SDK mode, Muse submits and exits on intake; replies push via SDK.
-            if not (role == "muse" and result.get("delivery") == "muse_gadget"):
+            # In async push modes (Muse Gadget / Grok CLI), submit exits on intake; replies push asynchronously.
+            async_intake = (
+                (role == "muse" and result.get("delivery") == "muse_gadget")
+                or (role == "grok" and result.get("delivery") == "grok_cli")
+            )
+            if not async_intake:
                 while result["state"] in ROUTED_PENDING:
                     result = lookup()
                     if result["state"] in ROUTED_PENDING:
                         time.sleep(min(0.1, remaining(deadline)))
         async_pending = (
-            role == "muse"
-            and result.get("delivery") == "muse_gadget"
+            (
+                (role == "muse" and result.get("delivery") == "muse_gadget")
+                or (role == "grok" and result.get("delivery") == "grok_cli")
+            )
             and result["state"] in ROUTED_PENDING
         )
         emit(result)
@@ -337,9 +343,15 @@ def perform_routed(role, command, args, cfg, journal, base):
         rejected = exc.bridge_response and 400 <= exc.status < 500 and exc.status != 408
         code = exc.code if exc.bridge_response or exc.status is None else f"http_{exc.status}"
         if rejected and code == "route_not_allowed":
-            message = "目标路由未启用（例如服务端未开启 Muse Gadget 模式时不支持发往 muse）。"
+            message = "目标路由未启用（例如服务端未开启 Muse Gadget 模式时不支持主动发往 muse）。"
         elif rejected and code == "unauthorized":
             message = "桥接器拒绝了当前令牌，请核对对应角色的独立配置文件与令牌。"
+        elif rejected and code == "reply_target_mismatch":
+            message = "回复目标与原委托发起方不一致，请核对 --to 和 --reply-to。"
+        elif rejected and code == "reply_already_saved":
+            message = "该委托已保存过答复，请勿重复覆盖提交。"
+        elif rejected and code == "request_not_delivered":
+            message = "原委托尚未完成投递，请稍后再回传。"
         else:
             message = "同一次交接请使用原操作编号。"
         emit({"state": "request_rejected" if rejected else "bridge_unavailable", "error": code,
@@ -434,12 +446,17 @@ def perform(role, command, args, cfg, journal):
         return 0 if empty_poll or result["state"] in ("result", "saved", "ready", "closed", "acknowledged") else 1
     except APIError as exc:
         rejected = exc.bridge_response and 400 <= exc.status < 500 and exc.status != 408
-        mode_active = rejected and exc.code == "muse_gadget_mode_active"
+        mode_active = rejected and exc.code in ("muse_gadget_mode_active", "grok_cli_mode_active")
+        if rejected and exc.code == "grok_cli_mode_active":
+            message = "当前服务端已开启 Grok CLI 模式，请改用 --to grok 或 --to dot 提交。"
+        elif rejected and exc.code == "muse_gadget_mode_active":
+            message = "当前服务端已开启 Muse Gadget 模式，请改用 --to grok 或 --to dot 提交。"
+        else:
+            message = "同一次交接请使用原操作编号 retry。"
         emit({"state": "request_rejected" if rejected else "bridge_unavailable",
               "error": exc.code, "operation": operation, "request_id": payload.get("request_id"),
               "intake": ("accepted" if accepted else "rejected" if rejected else "unknown") if route == "submit" else None,
-              "message": ("当前服务端已开启 Muse Gadget 模式，请改用 --to grok 或 --to dot 提交。"
-                          if mode_active else "同一次交接请使用原操作编号 retry。")})
+              "message": message})
         if mode_active:
             journal.done(operation)
         return 1
