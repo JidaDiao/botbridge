@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from gb_muse.dot_adapter import DotAdapter, EVENT, MODERN_VERSION
+from gb_muse.dot_adapter import DotAdapter, EVENT, MODERN_VERSION, REPLY_EVENT
 from gb_muse.dot_events import CallbackError
 from gb_muse.ledger import Rejected
 
@@ -26,6 +26,7 @@ class DotAdapterTests(unittest.TestCase):
         self.now = 1_760_000_000
         self.router = Mock()
         self.router.claim_dot.return_value = None
+        self.router.claim_dot_reply.return_value = None
         self.deliver = Mock(side_effect=self.accept_callback)
         self.adapter = DotAdapter(self.router, self.path, self.key, deliver=self.deliver,
                                   now=lambda: self.now)
@@ -42,10 +43,10 @@ class DotAdapterTests(unittest.TestCase):
             request["params"] = params
         return (adapter or self.adapter).rpc(request, protocol_version=version)
 
-    def subscription(self, url=None, *, secret=None, **extra):
+    def subscription(self, url=None, *, name=EVENT, secret=None, **extra):
         signing_secret = secret or self.signing_secret
         return {
-            "name": EVENT,
+            "name": name,
             "arguments": {},
             "delivery": {
                 "mode": "webhook",
@@ -65,10 +66,13 @@ class DotAdapterTests(unittest.TestCase):
         self.assertEqual(modern["cacheScope"], "private")
         tools = self.rpc("tools/list")["result"]["tools"]
         self.assertEqual({tool["name"] for tool in tools}, {"send_request", "get_result", "submit_reply"})
-        events = self.rpc("events/list")["result"]["events"]
-        self.assertEqual(events[0]["name"], EVENT)
-        self.assertIn("reply_to", events[0]["payloadSchema"]["required"])
-        self.assertNotIn("previous", events[0]["payloadSchema"]["required"])
+        events = {item["name"]: item for item in self.rpc("events/list")["result"]["events"]}
+        self.assertEqual(set(events), {EVENT, REPLY_EVENT})
+        self.assertIn("reply_to", events[EVENT]["payloadSchema"]["required"])
+        self.assertNotIn("previous", events[EVENT]["payloadSchema"]["required"])
+        reply_schema = events[REPLY_EVENT]["payloadSchema"]
+        self.assertEqual(set(reply_schema["required"]), {"request_id", "target", "state"})
+        self.assertNotIn("reply_token", reply_schema["properties"])
         self.assertIsNone(self.adapter.rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}))
 
     def test_refresh_reverifies_and_survives_restart(self):
@@ -107,7 +111,14 @@ class DotAdapterTests(unittest.TestCase):
 
         rotated = DotAdapter(self.router, self.path, "k" * 32, deliver=self.deliver,
                              now=lambda: self.now)
-        self.assertEqual(rotated.health(), {"subscribed": False, "expires_at": None})
+        self.assertEqual(rotated.health(), {
+            "subscribed": False,
+            "expires_at": None,
+            "events": {
+                EVENT: {"subscribed": False, "expires_at": None},
+                REPLY_EVENT: {"subscribed": False, "expires_at": None},
+            },
+        })
         self.assertIn("result", self.rpc("events/subscribe", original, adapter=rotated))
         self.assertFalse(self.adapter.health()["subscribed"])
         self.assertTrue(rotated.health()["subscribed"])
@@ -123,7 +134,7 @@ class DotAdapterTests(unittest.TestCase):
     def test_preexisting_non_openai_subscription_cannot_deliver_or_block_replacement(self):
         self.rpc("events/subscribe", self.subscription())
         with closing(self.adapter.connect()) as db, db:
-            db.execute("UPDATE dot_subscription SET url=? WHERE slot=1", ("https://example.com/events",))
+            db.execute("UPDATE dot_subscription SET url=? WHERE event=?", ("https://example.com/events", EVENT))
         self.deliver.reset_mock()
 
         self.assertFalse(self.adapter.health()["subscribed"])
@@ -280,3 +291,181 @@ class DotAdapterTests(unittest.TestCase):
 
         self.router.dot_delivery.assert_called_once_with(self.request_id, "failed")
         self.assertTrue(self.adapter.health()["subscribed"])
+
+    def test_legacy_single_slot_subscription_migrates_in_place(self):
+        import hashlib
+        import sqlite3
+
+        legacy_path = self.path.with_name("legacy-dot.sqlite")
+        owner = hashlib.sha256(self.key.encode("ascii")).hexdigest()
+        with closing(sqlite3.connect(legacy_path)) as db, db:
+            db.executescript("""
+                CREATE TABLE dot_subscription (
+                    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                    owner TEXT NOT NULL, id TEXT NOT NULL, url TEXT NOT NULL, secret BLOB NOT NULL,
+                    expires REAL NOT NULL, revision TEXT NOT NULL
+                );
+                CREATE TABLE dot_subscription_intent (
+                    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                    owner TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL
+                );
+            """)
+            db.execute(
+                "INSERT INTO dot_subscription VALUES (1, ?, ?, ?, ?, ?, ?)",
+                (owner, "legacy-sub-id", self.callback_url, self.signing_secret, self.now + 300, "legacy-rev"),
+            )
+
+        migrated = DotAdapter(self.router, legacy_path, self.key, deliver=self.deliver, now=lambda: self.now)
+        health = migrated.health()
+        self.assertTrue(health["subscribed"])
+        self.assertTrue(health["events"][EVENT]["subscribed"])
+        self.assertFalse(health["events"][REPLY_EVENT]["subscribed"])
+        self.assertEqual(migrated.subscription(EVENT)["id"], "legacy-sub-id")
+
+        reply_sub = self.rpc("events/subscribe", self.subscription(name=REPLY_EVENT), adapter=migrated)
+        self.assertIn("result", reply_sub)
+        self.assertTrue(migrated.health()["events"][EVENT]["subscribed"])
+        self.assertTrue(migrated.health()["events"][REPLY_EVENT]["subscribed"])
+
+    def test_independent_created_and_answered_subscriptions_and_reply_delivery(self):
+        created_sub = self.rpc("events/subscribe", self.subscription(name=EVENT))["result"]
+        reply_sub = self.rpc("events/subscribe", self.subscription(name=REPLY_EVENT))["result"]
+        self.assertNotEqual(created_sub["id"], reply_sub["id"])
+        health = self.adapter.health()
+        self.assertTrue(health["subscribed"])
+        self.assertTrue(health["events"][EVENT]["subscribed"])
+        self.assertTrue(health["events"][REPLY_EVENT]["subscribed"])
+
+        reply_job = {
+            "request_id": self.request_id,
+            "target": "grok",
+            "state": "answered",
+            "reply": "审计已完成",
+            "reply_kind": "answer",
+            "error": None,
+            "created": self.now,
+        }
+        self.router.claim_dot_reply.return_value = reply_job
+        self.deliver.reset_mock()
+        self.deliver.side_effect = [(503, None), (204, None)]
+        self.adapter.dispatch()
+        self.now += 4
+        self.adapter.dispatch()
+
+        first, second = self.deliver.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[2], reply_sub["id"])
+        self.assertEqual(first.args[3], "ans_" + self.request_id)
+        body = first.args[-1]
+        self.assertEqual(body["name"], REPLY_EVENT)
+        self.assertEqual(body["eventId"], "ans_" + self.request_id)
+        self.assertEqual(body["data"], {
+            "request_id": self.request_id,
+            "target": "grok",
+            "state": "answered",
+            "reply": "审计已完成",
+            "kind": "answer",
+        })
+        self.assertEqual(
+            [call.args for call in self.router.dot_reply_delivery.call_args_list],
+            [(self.request_id, "retry"), (self.request_id, "accepted")],
+        )
+
+        # 410 on reply callback only clears REPLY_EVENT and keeps EVENT intact.
+        self.router.dot_reply_delivery.reset_mock()
+        self.deliver.side_effect = lambda *_: (410, None)
+        self.adapter.dispatch()
+        self.router.dot_reply_delivery.assert_called_once_with(self.request_id, "offline")
+        self.assertTrue(self.adapter.health()["events"][EVENT]["subscribed"])
+        self.assertFalse(self.adapter.health()["events"][REPLY_EVENT]["subscribed"])
+        self.router.claim_dot_reply.reset_mock()
+        self.adapter.dispatch()
+        self.router.claim_dot_reply.assert_not_called()
+
+        # Re-subscribe reply event and deliver a terminal error notification.
+        self.deliver.side_effect = self.accept_callback
+        self.assertIn("result", self.rpc("events/subscribe", self.subscription(name=REPLY_EVENT)))
+        self.router.claim_dot_reply.return_value = {
+            "request_id": self.followup_id,
+            "target": "muse",
+            "state": "delivery_failed",
+            "reply": None,
+            "reply_kind": None,
+            "error": "muse_delivery_failed",
+            "created": self.now,
+        }
+        self.deliver.reset_mock()
+        self.adapter.dispatch()
+        err_body = self.deliver.call_args.args[-1]
+        self.assertEqual(err_body["data"], {
+            "request_id": self.followup_id,
+            "target": "muse",
+            "state": "delivery_failed",
+            "error": "muse_delivery_failed",
+        })
+        self.assertNotIn("reply", err_body["data"])
+        self.assertNotIn("reply_token", err_body["data"])
+
+        # Unsubscribing EVENT leaves REPLY_EVENT active.
+        self.assertEqual(self.rpc("events/unsubscribe", self.subscription(name=EVENT))["result"], {})
+        self.assertFalse(self.adapter.health()["events"][EVENT]["subscribed"])
+        self.assertTrue(self.adapter.health()["events"][REPLY_EVENT]["subscribed"])
+
+    def test_reply_event_auth_error_distinguishes_rotation_from_permanent_failure(self):
+        events = {item["name"]: item for item in self.rpc("events/list")["result"]["events"]}
+        self.assertIn("send_request", events[REPLY_EVENT]["description"])
+        self.assertIn("submit_reply", events[REPLY_EVENT]["description"])
+
+        self.rpc("events/subscribe", self.subscription(name=REPLY_EVENT))
+        reply_job = {
+            "request_id": self.request_id,
+            "target": "grok",
+            "state": "answered",
+            "reply": "密钥轮换期间的回包",
+            "reply_kind": "answer",
+            "error": None,
+            "created": self.now,
+        }
+        self.router.claim_dot_reply.return_value = reply_job
+        new_secret = b"n" * 32
+
+        def renew_reply_while_delivering(*args):
+            if args[-1].get("type") == "verification":
+                return self.accept_callback(*args)
+            renewed = self.rpc("events/subscribe", self.subscription(name=REPLY_EVENT, secret=new_secret))
+            self.assertIn("result", renewed)
+            return 403, None
+
+        self.deliver.reset_mock()
+        self.deliver.side_effect = renew_reply_while_delivering
+        self.adapter.dispatch()
+        self.router.dot_reply_delivery.assert_called_once_with(self.request_id, "offline")
+        first_call = self.deliver.call_args_list[0].args
+        self.assertEqual(first_call[1], self.signing_secret)
+
+        # Retrying uses the rotated secret and delivers the exact same event payload.
+        self.router.dot_reply_delivery.reset_mock()
+        self.deliver.side_effect = self.accept_callback
+        self.adapter.dispatch()
+        second_call = self.deliver.call_args.args
+        self.assertEqual(second_call[1], new_secret)
+        self.assertEqual(first_call[2:], second_call[2:])
+        self.router.dot_reply_delivery.assert_called_once_with(self.request_id, "accepted")
+
+        # 401/403 without secret rotation fails permanently while keeping REPLY_EVENT subscribed.
+        self.router.dot_reply_delivery.reset_mock()
+        self.deliver.side_effect = lambda *_: (401, None)
+        self.adapter.dispatch()
+        self.router.dot_reply_delivery.assert_called_once_with(self.request_id, "failed")
+        self.assertTrue(self.adapter.health()["events"][REPLY_EVENT]["subscribed"])
+
+        # dispatch_one_reply reads .dot SQLite at most twice on the happy path (pre-claim + post-claim).
+        self.deliver.side_effect = self.accept_callback
+        orig_sub = self.adapter.subscription
+        sub_calls = []
+        self.adapter.subscription = lambda ev=EVENT: (sub_calls.append(ev), orig_sub(ev))[1]
+        try:
+            self.adapter.dispatch_one_reply()
+        finally:
+            self.adapter.subscription = orig_sub
+        self.assertEqual(len(sub_calls), 2)

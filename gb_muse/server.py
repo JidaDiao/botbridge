@@ -299,6 +299,7 @@ class Bridge:
 
     def route_worker(self, target):
         warned = None
+        warned_reply = None
         next_check = 0
         while not self.stop.is_set():
             now = time.monotonic()
@@ -306,13 +307,23 @@ class Bridge:
                 if target == "dot":
                     self.dot.dispatch()
                     if now >= next_check:
-                        online = self.dot.health()["subscribed"]
+                        dot_health = self.dot.health()
+                        online = dot_health["subscribed"]
                         if online != warned:
                             if online:
                                 LOG.info("dot_subscription_available")
                             else:
                                 LOG.warning("dot_subscription_unavailable")
                             warned = online
+                        reply_online = bool(
+                            dot_health.get("events", {}).get("bridge.request.answered", {}).get("subscribed")
+                        )
+                        if reply_online != warned_reply:
+                            if reply_online:
+                                LOG.info("dot_reply_subscription_available")
+                            else:
+                                LOG.warning("dot_reply_subscription_unavailable")
+                            warned_reply = reply_online
                         next_check = now + 5
                 elif target == "muse":
                     self.muse.dispatch()
@@ -342,6 +353,7 @@ class Bridge:
                         self.router.maintenance()
                         if self.muse:
                             self.router.sync_grok_muse_replies()
+                        self.router.sync_grok_dot_replies()
                         next_check = now + 5
             except sqlite3.Error:
                 LOG.exception("route_storage_error target=%s", target)
@@ -393,11 +405,16 @@ class Bridge:
                                     body["kind"], body["text"], body.get("reuses"))
             if self.presence:
                 self.presence.helper(wake, "answer")
-            if self.router and self.muse:
+            if self.router:
+                if self.muse:
+                    try:
+                        self.router.sync_grok_muse_replies(grok_id=body["request_id"])
+                    except sqlite3.Error:
+                        LOG.exception("muse_reply_sync_storage_error")
                 try:
-                    self.router.sync_grok_muse_replies(grok_id=body["request_id"])
+                    self.router.sync_grok_dot_replies(grok_id=body["request_id"])
                 except sqlite3.Error:
-                    LOG.exception("muse_reply_sync_storage_error")
+                    LOG.exception("dot_reply_sync_storage_error")
         else:
             result = self.db.acknowledge(body["request_id"], body["result_id"])
         LOG.info("%s request=%s duplicate=%s", action, body["request_id"], result.get("duplicate", False))

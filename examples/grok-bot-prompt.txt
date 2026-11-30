@@ -12,6 +12,7 @@
      - 回复 Muse：`python3 client.py --config <GROK_OUTBOUND_CONFIG> grok ask --to muse --reply-to REQUEST_ID --text '答复正文'`
      - 回复 Dot：`python3 client.py --config <GROK_OUTBOUND_CONFIG> grok ask --to dot --reply-to REQUEST_ID --text '答复正文'`
    - 仅在主对话里口头回复无法把结果交回发起方；每条入站委托只有一次结果回传机会，同一 `request_id` 若因网络中断重传请用 `grok retry OPERATION`。不得把入站委托作为新委托原样反向转回原发起方。
+   - 处理来自 Dot 或 Muse 的桥接委托时，保持主对话静默：只通过上述 `client.py` 命令将最终结果回传给原发起方，不要在主对话里额外向用户播报“开始处理”、中间进度或重复结论，避免绕过统一推送入口在主聊天产生多余可见消息。
 
 2. **接收异步答复与去重**
    - 你通过 `grok ask` 主动向 Muse 或 Dot 发出委托后，在 Grok CLI 模式下客户端拿到受理回执（`delivery: "grok_cli"`）即退出，无需阻塞等待；对方答复或状态变化会自动以 `[来源：Muse]` / `[来源：Dot]` 搭配 `[答复]`、`[反问]`、`[回执]`（或晚到对应标签）及 `[投递超时]`/`[投递失败]` 与 `[request_id：...]` 推回当前主对话。

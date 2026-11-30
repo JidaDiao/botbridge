@@ -186,7 +186,9 @@
     ack:'Muse 确认交付', bridge_ready:'桥接服务启动', wake_accepted:'Webhook 已受理',
     wake_queued:'唤醒等待重试', wake_rejected:'唤醒失败', wake_unknown:'唤醒回执未知', status_unavailable:'状态查询失败',
     wake_worker_storage_error:'唤醒任务存储异常', bridge_storage_error:'接口存储异常',
-    dot_subscription_available:'Dot 订阅可用', dot_subscription_unavailable:'Dot 订阅不可用', route_expired:'路由任务到期',
+    dot_subscription_available:'Dot 订阅可用', dot_subscription_unavailable:'Dot 订阅不可用',
+    dot_reply_subscription_available:'Dot 回包订阅可用', dot_reply_subscription_unavailable:'Dot 回包订阅不可用',
+    dot_outbox_expired:'Dot 回包队列到期', route_expired:'路由任务到期',
     muse_delivery_accepted:'Muse 推送成功', muse_delivery_failed:'Muse 推送失败',
     muse_outbox_expired:'Muse 队列投递到期',
     muse_gadget_available:'Muse Gadget 在线', muse_gadget_unavailable:'Muse Gadget 离线',
@@ -366,10 +368,21 @@
     $('routing-section').hidden = !routing;
     if (!routing) return;
     const dot = routing.dot;
-    const expiry = Date.parse(dot?.expires_at);
-    const label = !dot ? '订阅未取得' : dot.subscribed ? 'Dot 订阅有效' :
-      Number.isFinite(expiry) ? 'Dot 订阅已过期' : 'Dot 待订阅';
-    status('dot-subscription', label, dot?.subscribed ? 'good' : 'warn');
+    const createdSub = dot?.events?.['bridge.request.created'] ?? dot;
+    const replySub = dot?.events?.['bridge.request.answered'];
+    const expiry = Date.parse(createdSub?.expires_at);
+    const replyExpiry = Date.parse(replySub?.expires_at);
+    const createdOk = Boolean(createdSub?.subscribed);
+    const replyOk = !replySub || Boolean(replySub.subscribed);
+    const allDotOk = Boolean(dot) && createdOk && replyOk;
+    let label = '订阅未取得';
+    if (dot) {
+      if (allDotOk) label = 'Dot 订阅有效';
+      else if (createdOk && !replyOk) label = Number.isFinite(replyExpiry) ? 'Dot 回包订阅已过期' : 'Dot 回包待订阅';
+      else if (!createdOk && replySub?.subscribed) label = Number.isFinite(expiry) ? 'Dot 委托订阅已过期' : 'Dot 委托待订阅';
+      else label = (Number.isFinite(expiry) || Number.isFinite(replyExpiry)) ? 'Dot 订阅已过期' : 'Dot 待订阅';
+    }
+    status('dot-subscription', label, allDotOk ? 'good' : 'warn');
     const counts = [['Dot', 'dot'], ['Grok Bot', 'grok']].map(([name, key]) => {
       const queue = routing.queues?.[key];
       if (!queue) return [name, '未取得'];
@@ -410,11 +423,18 @@
         grokCliRows.push(['Grok CLI 最近错误', grokCli.last_error + (grokCli.last_error_at != null ? ' · ' + time(grokCli.last_error_at) : '')]);
       }
     }
+    const dotRows = [];
+    if (Number.isFinite(expiry)) dotRows.push(['Dot 委托订阅到期', time(expiry / 1000)]);
+    if (replySub) {
+      dotRows.push(Number.isFinite(replyExpiry)
+        ? ['Dot 回包订阅到期', time(replyExpiry / 1000)]
+        : ['Dot 回包订阅', '待订阅']);
+    }
     rows('routing-meta', [
       ...counts,
       ...museRows,
       ...grokCliRows,
-      ...(Number.isFinite(expiry) ? [['Dot 订阅到期', time(expiry / 1000)]] : [])
+      ...dotRows
     ]);
   }
   function schedule() {

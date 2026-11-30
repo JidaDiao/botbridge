@@ -101,7 +101,7 @@ printf '%s\n' '请列出这个方案中还需确认的三项条件。' |
    - Grok 侧使用独立发件配置 `grok-outbound.json` 携带 `--to <muse|dot> --reply-to <request_id>` 回传答复，主动 `grok ask` 拿到 `delivery: "grok_cli"` 即退出（仅在推送终态失败时可用 `grok recover` 兜底取回答复）。
 4. 继续由现有的 `gb-muse.service` 启动 `python3 -m gb_muse.server`，使用原来的 `--database`。启用时会在同目录创建追加 `.routes` 和 `.dot` 后缀的 SQLite 文件，分别保存委托和 Dot 订阅。把它们和原账本一起备份，限制配置与日志的访问权限。路由账本绑定当前 Muse 聊天、Grok Bot 和 Dot 密钥，更换绑定需要先处理旧委托并另行迁移或启用新账本。
 5. 为 `public_base` 和各端 `base` 使用同一固定 HTTPS 源地址。反向代理继续转发原路径、新增的 `/v2/`、`/mcp/` 和查询参数，保留 `Authorization`、`X-Bridge-Chat`、`Origin` 和 `MCP-Protocol-Version` 请求头。保持上文的长轮询超时设置，并从代理访问日志和监控中排除带密钥的 MCP 路径。
-6. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，订阅 `bridge.request.created`，并参考 [Dot 提示词模板](examples/dot-prompt.txt) 配置指令。桥接器验证签名回调的挑战后才启用单个订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的 `subscribed`/`expires_at`、`muse_gadget` 与 `grok_cli` 连通状态与投递队列。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托在有效期内等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` 表示订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
+6. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，同时订阅 `bridge.request.created`（接收来自 Muse/Grok Bot 的新委托）和 `bridge.request.answered`（异步接收 Dot 所发委托的答复与失败/超时通知），并参考 [Dot 提示词模板](examples/dot-prompt.txt) 配置指令。桥接器验证签名回调的挑战后才启用各事件订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的总状态与 `events` 分事件订阅有效期、`muse_gadget` 与 `grok_cli` 连通状态与投递队列。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托与异步回包在有效期内排队等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` / `dot_reply_subscription_unavailable` 分别表示委托与回包订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
 7. 在 Grok Bot 运行环境中预置独立的 `0600` 权限发件配置 `grok-outbound.json`（复制自 [examples/grok-outbound.example.json](examples/grok-outbound.example.json)，推荐路径 `~/.config/botbridge/grok-outbound.json`），填入 `base` 与原始 Grok 发件令牌 `token`，并确认 Grok Bot 获准运行 `python3 client.py`。随后把该实际路径填入 [Grok Bot 提示词模板](examples/grok-bot-prompt.txt) 并更新到 Grok Bot 长期指令中。这样无论是 Grok CLI 主对话模式还是 Webhook + Helper 退化模式，Grok Bot 都能直接用同一份 `client.py` 收发委托，无需人工审批直连未知接口。
 
 若部署主机的系统 DNS 为 `connectors.api.openai.com` 返回代理虚拟地址，可设置 `"dot_callback_dns": "cloudflare"`。桥接器会优先使用系统 DNS。仅在这个域名的系统解析返回不安全地址时，才通过 Cloudflare 查询该公开域名的 A 记录，再验证公网地址和原域名的 TLS 证书。其他域名继续只用系统 DNS。
@@ -119,7 +119,7 @@ python3 client.py --config ~/.config/botbridge/grok-outbound.json grok ask --to 
 python3 client.py --config muse.json muse ask --to grok --reply-to REQUEST_ID --text '本周五晚 22:00 可发布。'
 ```
 
-Dot 收件后使用事件中的 `request_id`、`reply_token` 调用 `submit_reply`，把正文作为 `reply`。Dot 发件时调用 `send_request`，指定 `to="grok"`（启用 `muse_gadget` 时也支持 `to="muse"`）、`text` 以及自己生成的 `request_id`，共 32 个小写十六进制字符。随后用 `get_result` 按同一编号取回答复。重试使用同一编号和原参数。
+Dot 收件后使用 `bridge.request.created` 事件中的 `request_id`、`reply_token` 调用 `submit_reply`，把正文作为 `reply`。Dot 发件时调用 `send_request`，指定 `to="grok"`（启用 `muse_gadget` 时也支持 `to="muse"`）、`text` 以及自己生成的 `request_id`，共 32 个小写十六进制字符。对方答复或投递失败/超时后，桥接器会通过 `bridge.request.answered` 异步推送唤醒 Dot（同时保留 `get_result` 供短等或兜底查询）。重试使用同一编号和原参数。
 
 统一 HTTP 接口是 `POST /v2/requests` 和 `GET /v2/requests/<request_id>?wait=8`。提交数据包括 `request_id`、`to`、`text` 和可选的 `reply_to`。Muse 使用自己的 Bearer 令牌并传 `X-Bridge-Chat`（非 ASCII 或特殊字符使用 UTF-8 百分号编码）。Grok 只传独立的发件 Bearer。服务端响应带 `X-GB-Muse: 1`。客户端写出实际答复时状态为 `answered`。本地等待超时后，用原操作编号 `recover` 查询，或用 `retry` 幂等重试。
 

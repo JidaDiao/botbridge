@@ -43,7 +43,9 @@ EVENT = re.compile(
     r"\b(?:INFO|WARNING|ERROR) "
     r"(submit|helper_pull|answer|ack|wake_queued|wake_accepted|wake_rejected|wake_unknown|"
     r"status_unavailable|bridge_ready|wake_worker_storage_error|bridge_storage_error|"
-    r"dot_subscription_available|dot_subscription_unavailable|route_expired|"
+    r"dot_subscription_available|dot_subscription_unavailable|"
+    r"dot_reply_subscription_available|dot_reply_subscription_unavailable|dot_outbox_expired|"
+    r"route_expired|"
     r"muse_delivery_accepted|muse_delivery_failed|muse_outbox_expired|"
     r"muse_gadget_available|muse_gadget_unavailable|"
     r"grok_cli_delivery_accepted|grok_cli_delivery_failed|grok_cli_delivery_uncertain|"
@@ -164,7 +166,8 @@ def annotate_dot_history(path, legacy, history):
                 placeholders = ",".join("?" for _ in batch)
                 matches = routed.execute(f"""
                     SELECT grok_id FROM route_requests
-                    WHERE source='dot' AND target='grok' AND state IN ('handoff','forwarded')
+                    WHERE source='dot' AND target='grok'
+                        AND state IN ('handoff','forwarded','answered','expired','delivery_failed')
                         AND grok_id IN ({placeholders})
                 """, batch)
                 matched.update(row["grok_id"] for row in matches)
@@ -198,6 +201,17 @@ def route_queues(path, now):
             """, (now,))
         for row in rows:
             queues[row["target"]] = {"queued": row["queued"], "oldest_seconds": max(0, int(now - row["oldest"]))}
+        if "dot_outbox" in tables:
+            dot_box = db.execute("""
+                SELECT count(*) AS queued, min(created) AS oldest
+                FROM dot_outbox
+                WHERE delivery_state='queued' AND deadline>?
+            """, (now,)).fetchone()
+            if dot_box and dot_box["queued"]:
+                existing = queues["dot"]
+                box_age = max(0, int(now - dot_box["oldest"]))
+                oldest = box_age if existing["oldest_seconds"] is None else max(existing["oldest_seconds"], box_age)
+                queues["dot"] = {"queued": existing["queued"] + dot_box["queued"], "oldest_seconds": oldest}
         if "grok_cli_status" in tables and "grok_outbox" in tables:
             status_cols = {row[1] for row in db.execute("PRAGMA table_info(grok_cli_status)")}
             if "enabled" in status_cols:
@@ -237,19 +251,53 @@ def _official_openai_callback(url):
             and parsed.netloc.lower() in (host, f"{host}:443"))
 
 
+DOT_EVENTS = ("bridge.request.created", "bridge.request.answered")
+
+
 def dot_subscription(path, now, owner):
     with open_ledger(path) as db:
-        row = db.execute("""SELECT expires, url FROM dot_subscription
-            WHERE slot=1 AND (? IS NULL OR owner=?)""", (owner, owner)).fetchone()
-    if row is None:
-        return {"subscribed": False, "expires_at": None}
-    if owner is None:
-        # A lease from another bridge must not count as this Dot being online.
-        return None
-    expires = row["expires"]
-    official = _official_openai_callback(row["url"])
-    return {"subscribed": expires > now and official,
-            "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
+        db.execute("BEGIN")
+        cols = {row[1] for row in db.execute("PRAGMA table_info(dot_subscription)")}
+        if "event" in cols:
+            if owner is None:
+                any_row = db.execute("SELECT 1 FROM dot_subscription LIMIT 1").fetchone()
+                if any_row is not None:
+                    # A lease from another bridge must not count as this Dot being online.
+                    return None
+                rows = {}
+            else:
+                rows = {
+                    row["event"]: row
+                    for row in db.execute(
+                        "SELECT event, expires, url FROM dot_subscription WHERE owner=?",
+                        (owner,),
+                    )
+                }
+        else:
+            row = db.execute("""SELECT expires, url FROM dot_subscription
+                WHERE slot=1 AND (? IS NULL OR owner=?)""", (owner, owner)).fetchone()
+            if row is not None and owner is None:
+                return None
+            rows = {"bridge.request.created": row} if row is not None else {}
+
+    events = {}
+    for event_name in DOT_EVENTS:
+        row = rows.get(event_name)
+        if row is None:
+            events[event_name] = {"subscribed": False, "expires_at": None}
+        else:
+            expires = row["expires"]
+            official = _official_openai_callback(row["url"])
+            events[event_name] = {
+                "subscribed": expires > now and official,
+                "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+            }
+    primary = events["bridge.request.created"]
+    return {
+        "subscribed": primary["subscribed"],
+        "expires_at": primary["expires_at"],
+        "events": events,
+    }
 
 
 DEFAULT_MUSE_SOCKET = Path("/run/musegadget/musegadget.sock")

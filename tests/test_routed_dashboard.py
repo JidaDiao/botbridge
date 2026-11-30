@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from gb_muse import dashboard
-from gb_muse.dot_adapter import DotAdapter
+from gb_muse.dot_adapter import DotAdapter, EVENT, REPLY_EVENT
 from gb_muse.ledger import Ledger
 from gb_muse.router import Router
 
@@ -34,13 +34,32 @@ class RoutedDashboardTests(unittest.TestCase):
     def create_router(self):
         return Router(self.routes, self.ledger, lambda: None, binding=(self.chat, self.bot, self.owner))
 
-    def create_dot(self, expires=None, owner=None, url=None):
+    def create_dot(self, expires=None, owner=None, url=None, *, event=EVENT, reply_expires=None):
         adapter = DotAdapter(None, self.dot, self.mcp_key)
-        if expires is not None:
-            with closing(adapter.connect()) as db, db:
-                db.execute("INSERT INTO dot_subscription VALUES (1,?,?,?,?,?,?)",
-                           (owner or self.owner, "synthetic-private-id", url or self.callback, self.secret, expires,
-                            "synthetic-private-revision"))
+        with closing(adapter.connect()) as db, db:
+            if expires is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO dot_subscription VALUES (?,?,?,?,?,?,?)",
+                    (event, owner or self.owner, "synthetic-private-id", url or self.callback, self.secret, expires,
+                     "synthetic-private-revision"),
+                )
+            if reply_expires is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO dot_subscription VALUES (?,?,?,?,?,?,?)",
+                    (REPLY_EVENT, owner or self.owner, "synthetic-private-reply-id", url or self.callback,
+                     self.secret, reply_expires, "synthetic-private-reply-revision"),
+                )
+
+    @staticmethod
+    def dot_status(created_ok, created_exp=None, reply_ok=False, reply_exp=None):
+        return {
+            "subscribed": created_ok,
+            "expires_at": created_exp,
+            "events": {
+                EVENT: {"subscribed": created_ok, "expires_at": created_exp},
+                REPLY_EVENT: {"subscribed": reply_ok, "expires_at": reply_exp},
+            },
+        }
 
     def snapshot(self):
         with patch.object(dashboard.time, "time", return_value=self.now):
@@ -72,13 +91,13 @@ class RoutedDashboardTests(unittest.TestCase):
                 [(f"{index:032x}", target, self.body, state, self.now - age, self.now, self.now + lifetime)
                  for index, (target, state, age, lifetime) in enumerate(cases)])
         data = self.snapshot()["routing"]
+        created_iso = datetime.fromtimestamp(self.now + 60, timezone.utc).isoformat()
         self.assertEqual(data, {
             "queues": {
                 "dot": {"queued": 2, "oldest_seconds": 31},
                 "grok": {"queued": 1, "oldest_seconds": 12},
             },
-            "dot": {"subscribed": True,
-                    "expires_at": datetime.fromtimestamp(self.now + 60, timezone.utc).isoformat()},
+            "dot": self.dot_status(True, created_iso),
         })
         serialized = json.dumps(data)
         for private in (self.chat, self.bot, self.owner, self.mcp_key, self.callback, self.secret.decode(),
@@ -89,24 +108,25 @@ class RoutedDashboardTests(unittest.TestCase):
         self.create_router()
         self.create_dot(self.now, owner="a" * 64)
         data = self.snapshot()["routing"]
-        self.assertEqual(data["dot"], {"subscribed": False, "expires_at": None})
+        self.assertEqual(data["dot"], self.dot_status(False))
         self.assertEqual(data["queues"], {
             "dot": {"queued": 0, "oldest_seconds": None}, "grok": {"queued": 0, "oldest_seconds": None},
         })
         with closing(DotAdapter(None, self.dot, self.mcp_key).connect()) as db, db:
-            db.execute("UPDATE dot_subscription SET owner=? WHERE slot=1", (self.owner,))
-        self.assertEqual(self.snapshot()["routing"]["dot"], {
-            "subscribed": False, "expires_at": datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
-        })
+            db.execute("UPDATE dot_subscription SET owner=? WHERE event=?", (self.owner, EVENT))
+        self.assertEqual(
+            self.snapshot()["routing"]["dot"],
+            self.dot_status(False, datetime.fromtimestamp(self.now, timezone.utc).isoformat()),
+        )
 
     def test_non_official_callback_is_not_subscribed(self):
         self.create_router()
         self.create_dot(self.now + 60, url="https://example.invalid/private-callback")
         dot = self.snapshot()["routing"]["dot"]
-        self.assertEqual(dot, {
-            "subscribed": False,
-            "expires_at": datetime.fromtimestamp(self.now + 60, timezone.utc).isoformat(),
-        })
+        self.assertEqual(
+            dot,
+            self.dot_status(False, datetime.fromtimestamp(self.now + 60, timezone.utc).isoformat()),
+        )
         self.assertNotIn("example.invalid", json.dumps(dot))
 
     def test_missing_or_unreadable_dot_preserves_queues_and_legacy_snapshot(self):
@@ -128,10 +148,15 @@ class RoutedDashboardTests(unittest.TestCase):
         self.create_dot(self.now + 60)
         self.assertIsNone(self.snapshot()["routing"])
         self.assertFalse(self.routes.exists())
+        # Even a lone REPLY_EVENT row in the new schema must stay unknown without a verified binding.
+        with closing(DotAdapter(None, self.dot, self.mcp_key).connect()) as db, db:
+            db.execute("DELETE FROM dot_subscription")
+        self.create_dot(reply_expires=self.now + 60)
+        self.assertIsNone(self.snapshot()["routing"])
         with closing(DotAdapter(None, self.dot, self.mcp_key).connect()) as db, db:
             db.execute("DELETE FROM dot_subscription")
         self.assertEqual(self.snapshot()["routing"], {
-            "queues": None, "dot": {"subscribed": False, "expires_at": None},
+            "queues": None, "dot": self.dot_status(False, None, False, None),
         })
 
     def test_history_marks_actual_dot_handoffs_without_changing_side_or_reply_rows(self):
@@ -350,6 +375,84 @@ class RoutedDashboardTests(unittest.TestCase):
         )
         degraded = self.snapshot()["routing"]
         self.assertNotIn("grok_cli", degraded)
+
+    def test_dot_reply_subscription_outbox_legacy_table_and_answered_history(self):
+        import sqlite3
+
+        router = self.create_router()
+        # 1. Legacy single-slot .dot table stays readable in dashboard.
+        with closing(sqlite3.connect(self.dot)) as db, db:
+            db.execute("""CREATE TABLE dot_subscription (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                owner TEXT NOT NULL, id TEXT NOT NULL, url TEXT NOT NULL, secret BLOB NOT NULL,
+                expires REAL NOT NULL, revision TEXT NOT NULL
+            )""")
+            db.execute(
+                "INSERT INTO dot_subscription VALUES (1,?,?,?,?,?,?)",
+                (self.owner, "legacy-id", self.callback, self.secret, self.now + 120, "legacy-rev"),
+            )
+        legacy_iso = datetime.fromtimestamp(self.now + 120, timezone.utc).isoformat()
+        self.assertEqual(self.snapshot()["routing"]["dot"], self.dot_status(True, legacy_iso, False, None))
+
+        # 2. Dual subscriptions + dot_outbox items appear in dot queue age and never leak replies.
+        self.dot.unlink()
+        self.create_dot(self.now + 120, reply_expires=self.now + 240)
+        reply_iso = datetime.fromtimestamp(self.now + 240, timezone.utc).isoformat()
+        dot_req = "9" * 32
+        router.submit("dot", "grok", dot_req, "Routed Dot request")
+        router.dispatch_grok()
+        with closing(router.connect()) as db:
+            grok_id = db.execute("SELECT grok_id FROM route_requests WHERE id=?", (dot_req,)).fetchone()["grok_id"]
+        wake = self.ledger.next_wake()
+        owner = "8" * 32
+        self.ledger.wake_outcome(wake["id"], "accepted")
+        self.ledger.pull(wake["id"], wake["secret"], owner, "7" * 32, 4)
+        self.ledger.answer(wake["id"], wake["secret"], owner, "6" * 32, grok_id, "answer", self.body, None)
+        self.assertEqual(router.sync_grok_dot_replies(grok_id=grok_id), 1)
+
+        with patch.object(dashboard.time, "time", return_value=self.now + 15):
+            snap = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None})
+        self.assertEqual(snap["routing"]["dot"], self.dot_status(True, legacy_iso, True, reply_iso))
+        self.assertEqual(snap["routing"]["queues"]["dot"]["queued"], 1)
+        self.assertNotIn(self.body, json.dumps(snap["routing"]))
+
+        # Answered degraded Dot->Grok requests still keep source='dot' in history annotation.
+        rows = {(row["side"], row["id"]): row for row in snap["ledger"]["messages"]}
+        self.assertEqual(rows[("muse", grok_id)]["source"], "dot")
+
+        # New Dot reply log events are recognized by recent_events().
+        reply_events = (
+            "dot_reply_subscription_available",
+            "dot_reply_subscription_unavailable",
+            "dot_outbox_expired",
+        )
+        lines = "\n".join(
+            json.dumps({"MESSAGE": f"WARNING {ev} secret={self.body}", "__REALTIME_TIMESTAMP": "3000000"})
+            for ev in reply_events
+        )
+        with patch.object(dashboard, "command", return_value=lines):
+            self.assertEqual(dashboard.recent_events(), [{"at": 3.0, "kind": ev} for ev in reply_events])
+
+        # Standalone script subprocess execution reflects dual subscriptions and dot_outbox queue.
+        import subprocess
+        import sys
+        import time
+
+        live_now = time.time()
+        self.dot.unlink()
+        self.create_dot(live_now + 3600, reply_expires=live_now + 7200)
+        with closing(router.connect()) as db, db:
+            db.execute("UPDATE dot_outbox SET deadline=?, created=?", (live_now + 3600, live_now - 10))
+        raw = subprocess.check_output(
+            [sys.executable, "-B", dashboard.__file__, "--database", str(self.database), "--snapshot"],
+            text=True,
+        )
+        parsed = json.loads(raw)
+        self.assertTrue(parsed["routing"]["dot"]["subscribed"])
+        self.assertTrue(parsed["routing"]["dot"]["events"][EVENT]["subscribed"])
+        self.assertTrue(parsed["routing"]["dot"]["events"][REPLY_EVENT]["subscribed"])
+        self.assertEqual(parsed["routing"]["queues"]["dot"]["queued"], 1)
+        self.assertNotIn(self.body, json.dumps(parsed["routing"]))
 
 
 if __name__ == "__main__":

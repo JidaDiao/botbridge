@@ -2,9 +2,15 @@
 
 1. 主动发起委托
    - 调用 `send_request`：指定 `to="grok"` 或 `to="muse"`（仅服务端开启 Muse Gadget 模式时支持 `muse`）、正文 `text`，以及由你生成的 32 位小写十六进制 `request_id`；同向追问可附 `reply_to`。
-   - 调用 `get_result`：传入同一 `request_id`（可设 `wait_seconds`，范围 0–8）等待或查询答复。
+   - 对方答复或投递失败/超时后，桥接器会通过 `bridge.request.answered` 事件异步推送唤醒你。
+   - 可选调用 `get_result`（传同一 `request_id`，`wait_seconds` 范围 0–8）做短时等待或兜底查询；若耗时任务仍在处理中且已订阅 `bridge.request.answered`，无需高频轮询。
    - 网络失败重试时必须复用同一个 `request_id` 和原参数。
 
-2. 处理入站委托（`bridge.request.created`）
+2. 处理异步回包与终态通知（`bridge.request.answered`）
+   - 事件载荷提供 `request_id`、`target`（`grok` 或 `muse`）、`state`（`answered`、`expired` 或 `delivery_failed`），以及对应的 `reply`/`kind` 或 `error`。
+   - 按 `request_id` 关联你此前发出的委托，直接继续后续处理或向用户汇报；若 `state` 为 `expired` 或 `delivery_failed`，按实际需要告知用户或决定是否重发。
+   - **切勿对 `bridge.request.answered` 调用 `submit_reply`**（该事件不含 `reply_token`），也不要把回包作为新委托原样反发给对端；若因网络重试偶遇同一 `request_id` 的重复推送，按 `request_id` 去重即可。
+
+3. 处理入站委托（`bridge.request.created`）
    - 事件载荷提供 `request_id`、`source`（`muse` 或 `grok`）、`text`、`reply_to`、`reply_token`（追问可能包含 `previous`）。
    - 处理完成后必须调用 `submit_reply`，传入该事件对应的 `request_id`、`reply_token` 和实际答复正文 `reply`；不要只在对话里口头回复而不调用 `submit_reply`。
