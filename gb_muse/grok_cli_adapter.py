@@ -22,8 +22,12 @@ MAX_MESSAGE_BYTES = 60 * 1024
 TRUNCATION_SUFFIX = "\n\n[正文过长已截断，完整内容请查桥接账本]"
 SEND_TIMEOUT = 65.0
 THREAD_TIMEOUT = 20.0
-PROBE_TIMEOUT = 15.0
-PROBE_CACHE_SECONDS = 60.0
+PROBE_TIMEOUT = 20.0
+PROBE_CACHE_SECONDS = 120.0
+PROBE_INTERVAL_SECONDS = 90.0
+PROBE_RETRY_INTERVAL_SECONDS = 15.0
+PROBE_RECOVERY_INTERVAL_SECONDS = 30.0
+PROBE_FAILURE_THRESHOLD = 2
 THREAD_RECONCILE_LIMIT = 120
 SOURCE_LABELS = {"muse": "Muse", "dot": "Dot"}
 REPLY_LABELS = {
@@ -100,7 +104,55 @@ PERMANENT_MARKERS = (
     "not permitted",
     "send requires the live gateway",
 )
+HARD_PROBE_ERRORS = {
+    "FileNotFoundError",
+    "PermissionError",
+    "target_not_found",
+    "target_ambiguous",
+    "invalid_bot_list",
+    *OFFLINE_CODES,
+}
+HARD_PROBE_MARKERS = (
+    "cursor_access_token",
+    "keychain",
+    "secret service",
+    "secret-tool",
+    "safestorage",
+    "no matching credentials",
+    "active account changed",
+    "not signed in",
+    "not logged in",
+    "failed: 401",
+    "status 401",
+    "http 401",
+    "unauthorized",
+    "failed: 403",
+    "status 403",
+    "http 403",
+    "forbidden",
+    "enoent",
+    "eacces",
+    "cannot find module",
+    "no such file",
+    "command not found",
+)
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _hard_probe_marker(error):
+    if not isinstance(error, str) or not error:
+        return None
+    if error in HARD_PROBE_ERRORS:
+        return error
+    lowered = error.lower()
+    for marker in HARD_PROBE_MARKERS:
+        if marker in lowered:
+            return marker
+    return None
+
+
+def _is_hard_probe_failure(error):
+    return _hard_probe_marker(error) is not None
 
 
 def valid_target(value):
@@ -143,7 +195,7 @@ def same_target(left, right):
     return left == right
 
 
-def _clean_error(value, default="grok_cli_error", *, redact=()):
+def _redact_text(value, *, redact=()):
     text = CONTROL_CHARS.sub(" ", str(value or "")).strip()
     for secret in redact:
         if not isinstance(secret, str):
@@ -154,7 +206,11 @@ def _clean_error(value, default="grok_cli_error", *, redact=()):
         text = re.sub(re.escape(needle), "[redacted]", text, flags=re.IGNORECASE)
     text = SECRET_PATTERNS[0].sub(lambda match: f"{match.group(1)} [redacted]", text)
     text = SECRET_PATTERNS[1].sub(lambda match: f"{match.group(2)} [redacted]", text)
-    return (text or default)[:120]
+    return text
+
+
+def _clean_error(value, default="grok_cli_error", *, redact=()):
+    return (_redact_text(value, redact=redact) or default)[:120]
 
 
 def _cli_env():
@@ -433,12 +489,32 @@ def probe_cli(command, target, *, timeout=PROBE_TIMEOUT):
 
     payload = _parse_json_stdout(completed.stdout)
     if completed.returncode != 0:
-        detail = payload.get("error") if isinstance(payload, dict) else (completed.stderr or completed.stdout)
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if isinstance(code, str) and code in OFFLINE_CODES:
+            return {
+                "connected": False,
+                "bot_id": None,
+                "bot_name": None,
+                "error": _clean_error(code, redact=redact),
+            }
+        parts = []
+        if isinstance(payload, dict) and payload.get("error"):
+            parts.append(str(payload["error"]))
+        if completed.stderr:
+            parts.append(str(completed.stderr))
+        if completed.stdout:
+            parts.append(str(completed.stdout))
+        redacted_full = _redact_text(" ".join(parts), redact=redact)
+        detail = (payload.get("error") if isinstance(payload, dict) else None) or completed.stderr or completed.stdout
+        cleaned = _clean_error(detail, default=f"probe_exit_{completed.returncode}", redact=redact)
+        marker = _hard_probe_marker(redacted_full)
+        if marker is not None and not _is_hard_probe_failure(cleaned):
+            cleaned = f"{marker}: {cleaned}"[:120]
         return {
             "connected": False,
             "bot_id": None,
             "bot_name": None,
-            "error": _clean_error(detail, default=f"probe_exit_{completed.returncode}", redact=redact),
+            "error": cleaned,
         }
 
     matched, err = _resolve_target_from_list(payload, target)
@@ -479,6 +555,10 @@ class GrokCliAdapter:
         self.dispatch_lock = threading.Lock()
         self._probe_lock = threading.Lock()
         self._probe_cache = None
+        self._last_connected_probe = None
+        self._consecutive_probe_failures = 0
+        self._probe_in_flight = False
+        self._probe_generation = 0
 
     def _persist_probe(self, live):
         if self.router is None:
@@ -499,10 +579,64 @@ class GrokCliAdapter:
                 cached_at, cached = self._probe_cache
                 if 0 <= now - cached_at < PROBE_CACHE_SECONDS:
                     return dict(cached)
+            if self._probe_in_flight:
+                if self._probe_cache is not None:
+                    return dict(self._probe_cache[1])
+                return {"connected": False, "bot_id": None, "bot_name": None, "error": "probe_pending"}
+            # Release _probe_lock before blocking CLI I/O so _touch_live_probe() and
+            # cached /v2/health reads are never stalled behind a 20s probe timeout.
+            self._probe_in_flight = True
+            gen = self._probe_generation
+
+        try:
             live = self.probe(self.command, self.target)
-            self._probe_cache = (self.now(), dict(live))
-            self._persist_probe(live)
-            return dict(live)
+        except BaseException:
+            with self._probe_lock:
+                self._probe_in_flight = False
+            raise
+
+        with self._probe_lock:
+            try:
+                observed_at = self.now()
+                if live.get("connected"):
+                    self._probe_generation += 1
+                    self._consecutive_probe_failures = 0
+                    effective = dict(live)
+                    self._last_connected_probe = dict(effective)
+                elif self._probe_generation != gen and self._probe_cache is not None:
+                    # A live send succeeded while this probe was in flight; keep fresher online state.
+                    return dict(self._probe_cache[1])
+                else:
+                    error = live.get("error")
+                    # Hard local/auth/target failures surface immediately; transient network
+                    # blips require consecutive failures before flipping an online bot offline.
+                    if _is_hard_probe_failure(error) or self._last_connected_probe is None:
+                        self._consecutive_probe_failures = PROBE_FAILURE_THRESHOLD
+                        self._last_connected_probe = None
+                        effective = dict(live)
+                    else:
+                        self._consecutive_probe_failures += 1
+                        if self._consecutive_probe_failures < PROBE_FAILURE_THRESHOLD:
+                            LOG.info("grok_cli_probe_transient_failure count=%s error=%s",
+                                     self._consecutive_probe_failures, error or "unavailable")
+                            effective = dict(self._last_connected_probe)
+                        else:
+                            self._last_connected_probe = None
+                            effective = dict(live)
+                    self._probe_generation += 1
+                self._probe_cache = (observed_at, dict(effective))
+                self._persist_probe(effective)
+                return dict(effective)
+            finally:
+                self._probe_in_flight = False
+
+    def next_probe_interval(self):
+        with self._probe_lock:
+            if 0 < self._consecutive_probe_failures < PROBE_FAILURE_THRESHOLD:
+                return PROBE_RETRY_INTERVAL_SECONDS
+            if self._probe_cache is not None and not self._probe_cache[1].get("connected"):
+                return PROBE_RECOVERY_INTERVAL_SECONDS
+            return PROBE_INTERVAL_SECONDS
 
     def dispatch(self):
         # Deliver one queued send and reconcile one uncertain item at a time per process
@@ -520,13 +654,17 @@ class GrokCliAdapter:
         # Successful live gateway delivery proves reachability and keeps dashboard probe_at fresh
         # during long sequential send batches.
         with self._probe_lock:
+            self._probe_generation += 1
             cached = self._probe_cache[1] if self._probe_cache is not None else {}
+            previous = self._last_connected_probe or {}
             live = {
                 "connected": True,
-                "bot_id": cached.get("bot_id"),
-                "bot_name": cached.get("bot_name"),
+                "bot_id": cached.get("bot_id") or previous.get("bot_id"),
+                "bot_name": cached.get("bot_name") or previous.get("bot_name"),
                 "error": None,
             }
+            self._consecutive_probe_failures = 0
+            self._last_connected_probe = dict(live)
             self._probe_cache = (self.now(), dict(live))
             self._persist_probe(live)
 

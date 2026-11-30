@@ -1069,6 +1069,228 @@ class GrokCliIntegrationTests(unittest.TestCase):
             self.bridge.route_worker("grok_cli")
         self.assertEqual(calls["n"], 2)
 
+    def test_probe_debounce_absorbs_single_transient_blip_but_reports_consecutive_or_hard_failures(self):
+        from gb_muse.grok_cli_adapter import (
+            PROBE_INTERVAL_SECONDS,
+            PROBE_RECOVERY_INTERVAL_SECONDS,
+            PROBE_RETRY_INTERVAL_SECONDS,
+        )
+
+        # 1. Startup failure before ever seeing online must surface immediately (no fake online).
+        bot_id = self.grok_target
+        responses = iter([
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "probe_timeout"},
+            {"connected": True, "bot_id": bot_id, "bot_name": "Botbridge", "error": None},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "probe_timeout"},
+            {"connected": True, "bot_id": bot_id, "bot_name": "Botbridge", "error": None},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "socket hang up"},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "socket hang up"},
+            {"connected": True, "bot_id": bot_id, "bot_name": "Botbridge", "error": None},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "target_not_found"},
+            {"connected": True, "bot_id": bot_id, "bot_name": "Botbridge", "error": None},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "probe_timeout"},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "probe_timeout"},
+        ])
+        adapter = GrokCliAdapter(
+            self.router, bot_id,
+            deliver=lambda _c, _t, _m: ("accepted", "m-live", None),
+            probe=lambda _c, _t: next(responses),
+            now=self.now,
+        )
+
+        # First probe fails at startup -> offline immediately + recovery interval.
+        first = adapter.probe_status(force=True)
+        self.assertEqual((first["connected"], first["error"]), (False, "probe_timeout"))
+        self.assertEqual(adapter.next_probe_interval(), PROBE_RECOVERY_INTERVAL_SECONDS)
+
+        # Next probe succeeds -> online + steady 90s interval.
+        second = adapter.probe_status(force=True)
+        self.assertEqual((second["connected"], second["bot_name"]), (True, "Botbridge"))
+        self.assertEqual(adapter.next_probe_interval(), PROBE_INTERVAL_SECONDS)
+
+        # Single transient failure -> absorbed (stays online with cached name) + 15s fast recheck.
+        with self.assertLogs("gb_muse.grok_cli_adapter", level="INFO") as logs:
+            blip = adapter.probe_status(force=True)
+        self.assertEqual((blip["connected"], blip["bot_name"], blip["error"]), (True, "Botbridge", None))
+        self.assertEqual(adapter.next_probe_interval(), PROBE_RETRY_INTERVAL_SECONDS)
+        self.assertTrue(any("grok_cli_probe_transient_failure" in line for line in logs.output))
+
+        # Recovery on recheck -> counter resets and interval returns to 90s.
+        recovered = adapter.probe_status(force=True)
+        self.assertTrue(recovered["connected"])
+        self.assertEqual(adapter.next_probe_interval(), PROBE_INTERVAL_SECONDS)
+
+        # Two consecutive transient failures -> first absorbed, second flips offline + 30s recovery interval.
+        self.assertTrue(adapter.probe_status(force=True)["connected"])
+        self.assertEqual(adapter.next_probe_interval(), PROBE_RETRY_INTERVAL_SECONDS)
+        down = adapter.probe_status(force=True)
+        self.assertEqual((down["connected"], down["error"]), (False, "socket hang up"))
+        self.assertEqual(adapter.next_probe_interval(), PROBE_RECOVERY_INTERVAL_SECONDS)
+
+        # Back online, then a hard configuration/auth failure -> flips offline immediately (no debounce).
+        self.assertTrue(adapter.probe_status(force=True)["connected"])
+        hard = adapter.probe_status(force=True)
+        self.assertEqual((hard["connected"], hard["error"]), (False, "target_not_found"))
+        self.assertEqual(adapter.next_probe_interval(), PROBE_RECOVERY_INTERVAL_SECONDS)
+
+        # Successful live send resets transient failure count so one subsequent blip stays absorbed.
+        self.assertTrue(adapter.probe_status(force=True)["connected"])
+        self.assertTrue(adapter.probe_status(force=True)["connected"])  # transient count = 1
+        self.assertEqual(adapter.next_probe_interval(), PROBE_RETRY_INTERVAL_SECONDS)
+        adapter._touch_live_probe()
+        self.assertEqual(adapter.next_probe_interval(), PROBE_INTERVAL_SECONDS)
+        self.assertTrue(adapter.probe_status(force=True)["connected"])  # fresh transient count = 1 again
+
+    def test_probe_cli_hard_codes_long_errors_single_flight_concurrency_and_90s_boundary(self):
+        import threading
+        from gb_muse.grok_cli_adapter import (
+            PROBE_CACHE_SECONDS,
+            PROBE_INTERVAL_SECONDS,
+            PROBE_RECOVERY_INTERVAL_SECONDS,
+            PROBE_RETRY_INTERVAL_SECONDS,
+            _is_hard_probe_failure,
+        )
+
+        # 1. Real probe_cli() preserves structured OFFLINE_CODES and untruncated hard markers,
+        #    keeps 4-key contract & redaction, and flips GrokCliAdapter offline immediately.
+        state_file = self.directory / "probe-state.json"
+        state_file.write_text(json.dumps({"calls": [], "responses": []}), encoding="utf-8")
+        fake_gbot = make_fake_gbot(self.directory, state_file)
+        long_prefix = "x" * 150
+        state_file.write_text(json.dumps({
+            "calls": [],
+            "responses": [
+                {"rc": 0, "stdout": json.dumps([{"id": self.grok_target, "name": "Botbridge", "kind": "bot"}])},
+                {"rc": 1, "stdout": json.dumps({
+                    "code": "EXPIRED_DESCRIPTOR", "error": "desktop gateway descriptor expired",
+                })},
+                {"rc": 0, "stdout": json.dumps([{"id": self.grok_target, "name": "Botbridge", "kind": "bot"}])},
+                {"rc": 1, "stdout": json.dumps({
+                    "error": f"{long_prefix} Bearer supersecret999999 failed 401 unauthorized",
+                })},
+                {"rc": 0, "stdout": json.dumps([{"id": self.grok_target, "name": "Botbridge", "kind": "bot"}])},
+                {"rc": 1, "stderr": f"{long_prefix} Error: Cannot find module './dist/cli.js'"},
+            ],
+        }), encoding="utf-8")
+
+        real_adapter = GrokCliAdapter(
+            self.router, self.grok_target, command=fake_gbot, probe=probe_cli, now=self.now,
+        )
+        online = real_adapter.probe_status(force=True)
+        self.assertEqual(set(online), {"connected", "bot_id", "bot_name", "error"})
+        self.assertTrue(online["connected"])
+
+        expired_desc = real_adapter.probe_status(force=True)
+        self.assertEqual(expired_desc, {
+            "connected": False, "bot_id": None, "bot_name": None, "error": "EXPIRED_DESCRIPTOR",
+        })
+        self.assertEqual(real_adapter.next_probe_interval(), PROBE_RECOVERY_INTERVAL_SECONDS)
+
+        self.assertTrue(real_adapter.probe_status(force=True)["connected"])
+        long_401 = real_adapter.probe_status(force=True)
+        self.assertEqual(set(long_401), {"connected", "bot_id", "bot_name", "error"})
+        self.assertFalse(long_401["connected"])
+        self.assertLessEqual(len(long_401["error"]), 120)
+        self.assertNotIn("supersecret999999", long_401["error"])
+        self.assertTrue(_is_hard_probe_failure(long_401["error"]))
+        self.assertEqual(real_adapter.next_probe_interval(), PROBE_RECOVERY_INTERVAL_SECONDS)
+
+        self.assertTrue(real_adapter.probe_status(force=True)["connected"])
+        missing_mod = real_adapter.probe_status(force=True)
+        self.assertFalse(missing_mod["connected"])
+        self.assertLessEqual(len(missing_mod["error"]), 120)
+        self.assertTrue(_is_hard_probe_failure(missing_mod["error"]))
+
+        # 2. Slow probe releases _probe_lock: concurrent probe_status(force=False/True) and
+        #    _touch_live_probe() never block or double-spawn, and stale failure never overwrites
+        #    a newer _touch_live_probe().
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        probe_calls = {"count": 0}
+
+        def slow_probe(_cmd, _tgt):
+            probe_calls["count"] += 1
+            if probe_calls["count"] == 1:
+                return {"connected": True, "bot_id": self.grok_target, "bot_name": "Botbridge", "error": None}
+            if probe_calls["count"] == 2:
+                probe_entered.set()
+                self.assertTrue(release_probe.wait(5))
+                return {"connected": False, "bot_id": None, "bot_name": None, "error": "EXPIRED_DESCRIPTOR"}
+            if probe_calls["count"] == 3:
+                raise RuntimeError("unexpected_probe_crash")
+            return {"connected": True, "bot_id": self.grok_target, "bot_name": "Botbridge", "error": None}
+
+        conc_adapter = GrokCliAdapter(self.router, self.grok_target, probe=slow_probe, now=self.now)
+        self.assertTrue(conc_adapter.probe_status(force=True)["connected"])
+
+        self.timestamp += PROBE_CACHE_SECONDS + 10
+        slow_result = {}
+
+        def run_slow():
+            slow_result["value"] = conc_adapter.probe_status(force=True)
+
+        worker = threading.Thread(target=run_slow, daemon=True)
+        worker.start()
+        self.assertTrue(probe_entered.wait(2))
+
+        # Both force=False and force=True return cached state immediately without spawning a 2nd probe.
+        cached_non_force = conc_adapter.probe_status(force=False)
+        cached_force = conc_adapter.probe_status(force=True)
+        self.assertTrue(cached_non_force["connected"])
+        self.assertTrue(cached_force["connected"])
+        self.assertEqual(probe_calls["count"], 2)
+
+        # Live delivery finishes while slow probe is in flight -> completes immediately & bumps generation.
+        self.timestamp += 5
+        touch_at = self.timestamp
+        conc_adapter._touch_live_probe()
+
+        release_probe.set()
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(slow_result["value"]["connected"])
+        self.assertEqual(conc_adapter.next_probe_interval(), PROBE_INTERVAL_SECONDS)
+        with closing(self.router.connect()) as db:
+            st = db.execute("SELECT probe_connected, probe_at FROM grok_cli_status WHERE slot=1").fetchone()
+        self.assertEqual((st["probe_connected"], st["probe_at"]), (1, touch_at))
+
+        # Exception inside probe clears _probe_in_flight so subsequent probes still run.
+        with self.assertRaises(RuntimeError):
+            conc_adapter.probe_status(force=True)
+        self.assertTrue(conc_adapter.probe_status(force=True)["connected"])
+        self.assertEqual(probe_calls["count"], 4)
+
+        # 3. 90s boundary does NOT trigger double probe or pierce the 15s debounce window.
+        self.assertGreater(PROBE_CACHE_SECONDS, PROBE_INTERVAL_SECONDS)
+        boundary_calls = {"count": 0}
+        boundary_responses = iter([
+            {"connected": True, "bot_id": self.grok_target, "bot_name": "Botbridge", "error": None},
+            {"connected": False, "bot_id": None, "bot_name": None, "error": "probe_timeout"},
+        ])
+
+        def counted_probe(_cmd, _tgt):
+            boundary_calls["count"] += 1
+            return next(boundary_responses)
+
+        boundary_adapter = GrokCliAdapter(self.router, self.grok_target, probe=counted_probe, now=self.now)
+        self.assertTrue(boundary_adapter.probe_status(force=True)["connected"])
+        self.assertEqual(boundary_calls["count"], 1)
+
+        # At t = 90s, /v2/health (force=False) uses 120s cache instead of triggering an extra probe.
+        self.timestamp += PROBE_INTERVAL_SECONDS
+        self.assertTrue(boundary_adapter.probe_status(force=False)["connected"])
+        self.assertEqual(boundary_calls["count"], 1)
+
+        # route_worker's scheduled force=True probe gets a single transient blip -> absorbed + 15s retry.
+        self.assertTrue(boundary_adapter.probe_status(force=True)["connected"])
+        self.assertEqual(boundary_calls["count"], 2)
+        self.assertEqual(boundary_adapter.next_probe_interval(), PROBE_RETRY_INTERVAL_SECONDS)
+
+        # Follow-up /v2/health calls during the 15s retry window stay cached and never pierce debounce.
+        self.timestamp += 5
+        self.assertTrue(boundary_adapter.probe_status(force=False)["connected"])
+        self.assertEqual(boundary_calls["count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

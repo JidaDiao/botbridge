@@ -51,7 +51,7 @@ EVENT = re.compile(
     r"grok_cli_delivery_accepted|grok_cli_delivery_failed|grok_cli_delivery_uncertain|"
     r"grok_cli_reconciled|grok_cli_outbox_expired|grok_cli_available|grok_cli_unavailable)\b"
 )
-GROK_CLI_PROBE_STALE_SECONDS = 120
+GROK_CLI_PROBE_STALE_SECONDS = 300
 
 
 def command(*args, timeout=3, input=None):

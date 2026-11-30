@@ -346,7 +346,7 @@ class Bridge:
                             else:
                                 LOG.warning("grok_cli_unavailable")
                             warned = online
-                        next_check = time.monotonic() + 30
+                        next_check = time.monotonic() + self.grok_cli.next_probe_interval()
                 else:
                     self.router.dispatch_grok()
                     if now >= next_check:

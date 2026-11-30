@@ -359,8 +359,8 @@ class RoutedDashboardTests(unittest.TestCase):
         for private in (self.body, secret_target, secret_cmd):
             self.assertNotIn(private, serialized)
 
-        # Stale probe (>120s old) downgrades connected to False.
-        with patch.object(dashboard.time, "time", return_value=self.now + 200):
+        # Stale probe (>300s old) downgrades connected to False.
+        with patch.object(dashboard.time, "time", return_value=self.now + 350):
             stale = dashboard.snapshot(
                 database=self.database,
                 metadata={"errors": {}, "service": {"state": "active", "pid": None}},
