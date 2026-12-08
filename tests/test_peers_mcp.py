@@ -419,7 +419,7 @@ class PeerRoutingAndEndpointsTests(_BridgeFixtureMixin, unittest.TestCase):
         st, err = self.http("POST", "/v1/muse/lookup", {"request_id": identifier()}, role="codex")
         self.assertEqual((st, err["error"]), (401, "unauthorized"))
 
-        # /v2/agents updates peer last_seen and reports builtin targets.
+        # /v2/agents and /v2/health?view=agents update peer last_seen and report builtin targets.
         st, agents = self.http("GET", "/v2/agents", role="codex")
         self.assertEqual(st, 200)
         self.assertEqual(agents["self"], {"id": "codex", "label": "Codex", "type": "peer"})
@@ -429,6 +429,10 @@ class PeerRoutingAndEndpointsTests(_BridgeFixtureMixin, unittest.TestCase):
         self.assertEqual(by_id["grok"]["mode"], "grok_cli")
         self.assertEqual(by_id["dot"]["mode"], "mcp_events")
         self.assertTrue(agents["files"]["enabled"])
+
+        st_q, agents_q = self.http("GET", "/v2/health?view=agents", role="codex")
+        self.assertEqual(st_q, 200)
+        self.assertEqual(agents_q, agents)
 
         # /v2/health includes peers when configured for builtin callers and hides peers from peer callers.
         st, health = self.http("GET", "/v2/health", role="muse")

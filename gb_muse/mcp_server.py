@@ -357,7 +357,7 @@ class BridgeClient:
     def _ensure_identity(self):
         if self._verified:
             return None
-        status = self._request_json("/v2/agents", method="GET")
+        status = self._request_json("/v2/health?view=agents", method="GET")
         self_info = status.get("self") if isinstance(status, dict) else None
         if not isinstance(self_info, dict) or self_info.get("type") != "peer":
             raise ValueError("peer_identity_required")
@@ -396,7 +396,7 @@ class BridgeClient:
         cached = self._ensure_identity()
         if cached is not None:
             return cached
-        return self._request_json("/v2/agents", method="GET")
+        return self._request_json("/v2/health?view=agents", method="GET")
 
     def send_request(self, *, to, text, reply_to=None, file_paths=None, file_ids=None,
                      request_id=None, wait_seconds=0):

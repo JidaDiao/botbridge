@@ -782,7 +782,7 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                     LOG.exception("bridge_storage_error")
                     self.respond(503, {"error": "storage_unavailable"})
             elif bridge.router and (
-                self.path == "/v2/agents"
+                self.path in ("/v2/agents", "/v2/health?view=agents")
                 or self.path == "/v2/requests"
                 or self.path.startswith("/v2/requests?")
                 or self.path.startswith("/v2/requests/")
@@ -796,7 +796,7 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                                  "grok_cli": bridge.grok_cli_health(), "files": bridge.files_health()}
                         if bridge.peers and source in BUILTIN_AGENTS:
                             value["peers"] = bridge.peers_health()
-                    elif self.path == "/v2/agents":
+                    elif self.path in ("/v2/agents", "/v2/health?view=agents"):
                         value = bridge.agents_status(source)
                     elif self.path == "/v2/requests" or self.path.startswith("/v2/requests?"):
                         query = _parse_requests_query(self.path)
