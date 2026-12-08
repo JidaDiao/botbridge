@@ -887,6 +887,50 @@ class TestBridge(unittest.TestCase):
             for table in ("runs", "requests", "results"):
                 self.assertEqual(db.execute("SELECT count(*) FROM " + table).fetchone()[0], 1)
 
+    def test_idle_ledger_paths_skip_begin_immediate_write_lock(self):
+        writes = []
+        original_tx = self.db.transaction
+
+        def track_tx(write=True):
+            writes.append(write)
+            return original_tx(write=write)
+
+        # 1. Idle advance_idle_run / next_wake only use read-only transactions.
+        with patch.object(self.db, "transaction", side_effect=track_tx):
+            self.assertFalse(self.db.advance_idle_run())
+            self.assertIsNone(self.db.next_wake())
+        self.assertTrue(writes and all(w is False for w in writes))
+
+        # 2. Active run with no ready queued work: next_wake/advance_idle_run/view/pull(pending) stay read-only.
+        req = self.send("Read-only checks")
+        run = self.wake()
+        self.take(run)
+        writes.clear()
+        with patch.object(self.db, "transaction", side_effect=track_tx):
+            self.assertFalse(self.db.advance_idle_run())
+            self.assertIsNone(self.db.next_wake())
+            self.assertEqual(self.db.view(req)["state"], "waiting")
+            self.assertEqual(self.take(run)["state"], "pending")
+        self.assertTrue(writes and all(w is False for w in writes))
+
+        # 3. After closing, pull(closed) and view(wait_end) stay read-only; check_due view stays read-only.
+        self.now += HELPER_IDLE_SECONDS
+        self.assertTrue(self.db.advance_idle_run())
+        writes.clear()
+        with patch.object(self.db, "transaction", side_effect=track_tx):
+            self.assertEqual(self.take(run)["state"], "closed")
+            self.assertEqual(self.db.view(req)["state"], "idle_no_reply")
+        self.assertTrue(writes and all(w is False for w in writes))
+
+        req2 = self.send("Check due read-only")
+        self.now += 100
+        run2 = self.wake()
+        self.now += self.db.reply_seconds
+        writes.clear()
+        with patch.object(self.db, "transaction", side_effect=track_tx):
+            self.assertEqual(self.db.view(req2)["state"], "check_due")
+        self.assertEqual(writes, [False])
+
 
 if __name__ == "__main__":
     unittest.main()

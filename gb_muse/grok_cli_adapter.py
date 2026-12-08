@@ -237,8 +237,8 @@ def header_line(job):
     return f"[来源：{source_label}] [{tag}] [request_id：{request_id}]"
 
 
-def format_message(job):
-    """Format an outbound Grok Bot main-thread message with explicit origin and request ID."""
+def _message_parts(job):
+    """Split an outbound Grok Bot message into (prefix, body, suffix) so truncation only trims body."""
     header = header_line(job)
     source = job["source"]
     request_id = job["request_id"]
@@ -247,38 +247,59 @@ def format_message(job):
         lines = [header]
         if job.get("reply_to"):
             lines.append(f"[关联原请求：{job['reply_to']}]")
-        lines.append(job["text"])
-        lines.append(
-            f"\n[回传说明：完成后请通过 Botbridge 客户端（client.py）使用 grok-outbound.json 回复，"
+        prefix = "\n".join(lines) + "\n"
+        suffix = (
+            f"\n\n[回传说明：完成后请通过 Botbridge 客户端（client.py）使用 grok-outbound.json 回复，"
             f"携带 --to {source} --reply-to {request_id}]"
         )
-        return "\n".join(lines)
+        return prefix, job["text"], suffix
     if kind == "reply":
         reply_kind = job.get("reply_kind") or "answer"
-        lines = [header, job["text"]]
-        if reply_kind in ("question", "late_question"):
-            lines.append(
-                f"\n[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
-            )
-        return "\n".join(lines)
-    return f"{header}\n{job['text']}"
+        prefix = f"{header}\n"
+        suffix = (
+            f"\n\n[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
+            if reply_kind in ("question", "late_question")
+            else ""
+        )
+        return prefix, job["text"], suffix
+    return f"{header}\n", job["text"], ""
 
 
-def _bound_message(message):
-    raw = message.encode("utf-8")
-    if len(raw) <= MAX_MESSAGE_BYTES:
-        return message
-    low, high = 0, len(message)
-    best = TRUNCATION_SUFFIX
+def format_message(job):
+    """Format an outbound Grok Bot main-thread message with explicit origin and request ID."""
+    prefix, body, suffix = _message_parts(job)
+    return f"{prefix}{body}{suffix}"
+
+
+def _truncate_utf8_body(prefix, body, suffix):
+    low, high = 0, len(body)
+    best = f"{prefix}{TRUNCATION_SUFFIX}{suffix}"
     while low <= high:
         mid = (low + high) // 2
-        candidate = message[:mid] + TRUNCATION_SUFFIX
+        candidate = f"{prefix}{body[:mid]}{TRUNCATION_SUFFIX}{suffix}"
         if len(candidate.encode("utf-8")) <= MAX_MESSAGE_BYTES:
             best = candidate
             low = mid + 1
         else:
             high = mid - 1
     return best
+
+
+def _bound_message(message):
+    if len(message.encode("utf-8")) <= MAX_MESSAGE_BYTES:
+        return message
+    return _truncate_utf8_body("", message, "")
+
+
+def _bound_job_message(job):
+    """Bound an outbound job message to MAX_MESSAGE_BYTES while preserving header and reply instructions."""
+    prefix, body, suffix = _message_parts(job)
+    message = f"{prefix}{body}{suffix}"
+    if len(message.encode("utf-8")) <= MAX_MESSAGE_BYTES:
+        return message
+    if len((prefix + TRUNCATION_SUFFIX + suffix).encode("utf-8")) > MAX_MESSAGE_BYTES:
+        return _bound_message(message)
+    return _truncate_utf8_body(prefix, body, suffix)
 
 
 def _parse_json_stdout(stdout):
@@ -419,15 +440,12 @@ def send_via_cli(command, target, message, *, timeout=SEND_TIMEOUT):
     return "unknown", None, _clean_error(payload.get("error") or completed.stderr, default="delivery_unknown", redact=redact)
 
 
-def reconcile_via_cli(command, target, expected_header, *, timeout=THREAD_TIMEOUT):
-    """Read-only check via `gbot thread --gateway --json` to confirm an uncertain delivery."""
-    executable = resolve_command(command)
+def _run_thread_reconcile(executable, command, target, expected_header, *, after_id=None, timeout=THREAD_TIMEOUT):
     redact = (target, command, executable)
-    argv = [
-        executable, "thread", "--gateway", "--no-history",
-        "--limit", str(THREAD_RECONCILE_LIMIT), "--json",
-        "--", target,
-    ]
+    argv = [executable, "thread", "--gateway", "--no-history"]
+    if after_id is not None:
+        argv.extend(["--after", after_id])
+    argv.extend(["--limit", str(THREAD_RECONCILE_LIMIT), "--json", "--", target])
     try:
         completed = subprocess.run(
             argv,
@@ -462,6 +480,27 @@ def reconcile_via_cli(command, target, expected_header, *, timeout=THREAD_TIMEOU
             entry_id = entry.get("id")
             return "found", entry_id if isinstance(entry_id, str) and entry_id else None, None
     return "not_found", None, None
+
+
+def reconcile_via_cli(command, target, expected_header, *, after_id=None, timeout=THREAD_TIMEOUT):
+    """Read-only check via `gbot thread --gateway --json` to confirm an uncertain delivery."""
+    executable = resolve_command(command)
+    if (
+        isinstance(after_id, str)
+        and bool(after_id.strip())
+        and not after_id.startswith("-")
+        and CONTROL_CHARS.search(after_id) is None
+    ):
+        state, message_id, error = _run_thread_reconcile(
+            executable, command, target, expected_header,
+            after_id=after_id, timeout=timeout,
+        )
+        if state == "found":
+            return state, message_id, error
+    return _run_thread_reconcile(
+        executable, command, target, expected_header,
+        after_id=None, timeout=timeout,
+    )
 
 
 def probe_cli(command, target, *, timeout=PROBE_TIMEOUT):
@@ -559,6 +598,8 @@ class GrokCliAdapter:
         self._consecutive_probe_failures = 0
         self._probe_in_flight = False
         self._probe_generation = 0
+        self._offline_streak = 0
+        self._offline_until = 0.0
 
     def _persist_probe(self, live):
         if self.router is None:
@@ -601,6 +642,8 @@ class GrokCliAdapter:
                 if live.get("connected"):
                     self._probe_generation += 1
                     self._consecutive_probe_failures = 0
+                    self._offline_streak = 0
+                    self._offline_until = 0.0
                     effective = dict(live)
                     self._last_connected_probe = dict(effective)
                 elif self._probe_generation != gen and self._probe_cache is not None:
@@ -629,6 +672,19 @@ class GrokCliAdapter:
                 return dict(effective)
             finally:
                 self._probe_in_flight = False
+
+    def probe_if_due(self):
+        """Return cached online status within PROBE_INTERVAL_SECONDS unless debouncing or due."""
+        with self._probe_lock:
+            if self._probe_cache is not None:
+                cached_at, cached = self._probe_cache
+                if (
+                    cached.get("connected")
+                    and self._consecutive_probe_failures == 0
+                    and 0 <= self.now() - cached_at < PROBE_INTERVAL_SECONDS
+                ):
+                    return dict(cached)
+        return self.probe_status(force=True)
 
     def next_probe_interval(self):
         with self._probe_lock:
@@ -664,19 +720,29 @@ class GrokCliAdapter:
                 "error": None,
             }
             self._consecutive_probe_failures = 0
+            self._offline_streak = 0
+            self._offline_until = 0.0
             self._last_connected_probe = dict(live)
             self._probe_cache = (self.now(), dict(live))
             self._persist_probe(live)
 
     def dispatch_one(self):
+        if self.now() < self._offline_until:
+            return False
         job = self.router.claim_grok_cli(target=self.target)
         if job is None:
             return False
-        text = format_message(job)
+        text = _bound_job_message(job)
         outcome, message_id, error = self.deliver(self.command, self.target, text)
         final_outcome, final_error = self.router.grok_cli_delivery(
             job["id"], outcome, message_id=message_id, error=error
         )
+        if outcome == "offline":
+            self._offline_streak += 1
+            self._offline_until = self.now() + min(15, 2 ** min(self._offline_streak, 4))
+        elif outcome in ("accepted", "retry", "failed", "unknown"):
+            self._offline_streak = 0
+            self._offline_until = 0.0
         if outcome == "accepted":
             self._touch_live_probe()
         if final_outcome == "accepted":
@@ -698,11 +764,19 @@ class GrokCliAdapter:
         if job is None:
             return False
         expected = header_line(job)
-        state, message_id, error = self.reconcile(self.command, self.target, expected)
+        if self.reconcile is reconcile_via_cli:
+            getter = getattr(self.router, "last_grok_cli_message_id", None)
+            after_id = getter(self.target) if callable(getter) else None
+            state, message_id, error = self.reconcile(
+                self.command, self.target, expected, after_id=after_id
+            )
+        else:
+            state, message_id, error = self.reconcile(self.command, self.target, expected)
         final_outcome, final_error = self.router.grok_cli_reconcile(
             job["id"], state, message_id=message_id, error=error
         )
         if final_outcome == "accepted":
+            self._touch_live_probe()
             LOG.info("grok_cli_reconciled request=%s kind=%s source=%s",
                      job["request_id"], job["kind"], job["source"])
         elif final_outcome == "failed":

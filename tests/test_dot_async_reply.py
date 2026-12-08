@@ -896,7 +896,7 @@ class DotAsyncReplyIntegrationTests(unittest.TestCase):
         mono = [100.0]
         ticks = [0]
 
-        def fake_wait(_timeout):
+        def fake_wait(_target, _timeout):
             ticks[0] += 1
             if ticks[0] == 1:
                 self.subscribe(REPLY_EVENT)
@@ -906,7 +906,7 @@ class DotAsyncReplyIntegrationTests(unittest.TestCase):
             return False
 
         with patch("gb_muse.server.time.monotonic", side_effect=lambda: mono[0]), \
-             patch.object(self.bridge.stop, "wait", side_effect=fake_wait):
+             patch.object(self.bridge, "wait_worker", side_effect=fake_wait):
             with self.assertLogs("gb_muse", level="INFO") as logs:
                 self.bridge.route_worker("dot")
         joined = "\n".join(logs.output)
@@ -934,6 +934,171 @@ class DotAsyncReplyIntegrationTests(unittest.TestCase):
         })["result"]
         self.assertTrue(misuse["isError"])
         self.assertEqual(misuse["structuredContent"], {"error": "invalid_reply_authorization"})
+
+    def test_inflight_muse_dot_and_reply_leases_survive_deadline_maintenance_and_recover_on_restart(self):
+        self.subscribe(EVENT)
+        self.subscribe(REPLY_EVENT)
+
+        # 1. Muse request claimed near deadline settles as delivered past deadline within lease,
+        #    and maintenance() does not expire or queue premature notices while in sending lease.
+        r_muse = identifier()
+        self.http("POST", "/v2/requests", {"request_id": r_muse, "to": "muse", "text": "Muse临界在途"}, role="grok")
+        self.timestamp += self.router.delivery_seconds - 5
+        m_job = self.router.claim_muse(session_id=self.muse_session)
+        self.assertEqual(m_job["state"], "sending")
+        self.timestamp += 10  # 5s past deadline, within 75s sending lease
+        self.router.maintenance()
+        self.assertEqual(self.router.result("grok", r_muse)["state"], "queued")
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM muse_outbox WHERE id=?", (m_job["id"],)).fetchone()["state"],
+                "sending",
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM grok_outbox WHERE request_id=? AND kind='notice'", (r_muse,)).fetchone()[0],
+                0,
+            )
+        self.assertEqual(self.router.muse_delivery(m_job["id"], "accepted", message_id="m-lease-ok"), ("accepted", None))
+        self.assertEqual(self.router.result("grok", r_muse)["state"], "delivered")
+        status, saved = self.http("POST", "/v2/requests", {
+            "request_id": identifier(), "to": "grok", "reply_to": r_muse, "text": "Muse临界答复",
+        }, role="muse")
+        self.assertEqual((status, saved["state"]), (200, "reply_saved"))
+        self.assertTrue(self.grok_cli.dispatch())
+        self.assertIn("Muse临界答复", self.grok_sent[-1][1])
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT state, reply FROM route_requests WHERE id=?", (r_muse,)).fetchone()[:],
+                ("answered", "Muse临界答复"),
+            )
+
+        # 2. Inbound Muse reply while muse_outbox is still in active 'sending' lease past deadline
+        #    converges muse_outbox to delivered. Also verify sending reply hides reply in projection.
+        r_muse_in = identifier()
+        self.http("POST", "/v2/requests", {"request_id": r_muse_in, "to": "muse", "text": "Muse未回执先答"}, role="grok")
+        self.timestamp += self.router.delivery_seconds - 5
+        m_job2 = self.router.claim_muse(session_id=self.muse_session)
+        self.timestamp += 10
+        status, saved2 = self.http("POST", "/v2/requests", {
+            "request_id": identifier(), "to": "grok", "reply_to": r_muse_in, "text": "抢先回执答复",
+        }, role="muse")
+        self.assertEqual((status, saved2["state"]), (200, "reply_saved"))
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM muse_outbox WHERE id=?", (m_job2["id"],)).fetchone()["state"],
+                "delivered",
+            )
+
+        # Verify _project_muse_push hides reply while muse_outbox reply is in 'sending'.
+        self.assertTrue(self.grok_cli.dispatch())  # drain reply for r_muse_in
+        r_m2g = identifier()
+        self.http("POST", "/v2/requests", {"request_id": r_m2g, "to": "grok", "text": "隐藏sending回包"}, role="muse")
+        self.assertTrue(self.grok_cli.dispatch())
+        status, rep_saved = self.http("POST", "/v2/requests", {
+            "request_id": identifier(), "to": "muse", "reply_to": r_m2g, "text": "给Muse的回包",
+        }, role="grok")
+        self.assertEqual((status, rep_saved["state"]), (200, "reply_saved"))
+        reply_job = self.router.claim_muse(session_id=self.muse_session)
+        self.assertEqual(reply_job["kind"], "reply")
+        sending_view = self.router.result("muse", r_m2g)
+        self.assertEqual(sending_view["muse_delivery"], "sending")
+        self.assertNotIn("reply", sending_view)
+        self.assertEqual(self.router.muse_delivery(reply_job["id"], "accepted", message_id="m-rep"), ("accepted", None))
+
+        # 3. Dot request claimed near deadline settles within dot_inflight_until and accepts reply.
+        r_dot = identifier()
+        self.http("POST", "/v2/requests", {"request_id": r_dot, "to": "dot", "text": "Dot临界在途"}, role="muse")
+        self.timestamp += self.router.delivery_seconds - 5
+        d_job = self.router.claim_dot()
+        self.timestamp += 10  # 5s past deadline, within 30s dot_inflight_until
+        self.router.maintenance()
+        self.assertEqual(self.router.result("muse", r_dot)["state"], "queued")
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM muse_outbox WHERE request_id=? AND kind='notice'", (r_dot,)).fetchone()[0],
+                0,
+            )
+        self.router.dot_delivery(r_dot, "accepted")
+        with closing(self.router.connect_ro()) as db:
+            d_row = db.execute("SELECT state, dot_inflight_until FROM route_requests WHERE id=?", (r_dot,)).fetchone()
+        self.assertEqual((d_row["state"], d_row["dot_inflight_until"]), ("delivered", None))
+        self.router.answer_dot(r_dot, d_job["reply_token"], "Dot临界答复")
+        self.assertTrue(self.muse.dispatch())
+        self.assertIn("Dot临界答复", self.muse_sent[-1][1])
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT state, reply FROM route_requests WHERE id=?", (r_dot,)).fetchone()[:],
+                ("answered", "Dot临界答复"),
+            )
+
+        # 4. dot_outbox in 'sending' survives maintenance past deadline and settles on accepted.
+        r_d2g = identifier()
+        self.tool("send_request", to="grok", request_id=r_d2g, text="Dot回复在途保护")
+        self.assertTrue(self.grok_cli.dispatch())
+        self.http("POST", "/v2/requests", {
+            "request_id": identifier(), "to": "dot", "reply_to": r_d2g, "text": "Dot在途回包",
+        }, role="grok")
+        self.timestamp += DOT_REPLY_DELIVERY_SECONDS - 5
+        dr_job = self.router.claim_dot_reply()
+        self.assertEqual(dr_job["delivery_state"], "sending")
+        self.timestamp += 10  # 5s past dot_outbox deadline, within 30s sending lease
+        self.router.maintenance()
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT delivery_state FROM dot_outbox WHERE request_id=?", (r_d2g,)).fetchone()["delivery_state"],
+                "sending",
+            )
+        self.router.dot_reply_delivery(r_d2g, "accepted")
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT delivery_state FROM dot_outbox WHERE request_id=?", (r_d2g,)).fetchone()["delivery_state"],
+                "delivered",
+            )
+
+        # 5. Startup recovery resets residual sending rows and dot_inflight_until.
+        r_crash_muse = identifier()
+        r_crash_dot = identifier()
+        self.http("POST", "/v2/requests", {"request_id": r_crash_muse, "to": "muse", "text": "重启恢复Muse"}, role="grok")
+        self.http("POST", "/v2/requests", {"request_id": r_crash_dot, "to": "dot", "text": "重启恢复Dot"}, role="grok")
+        crash_m = self.router.claim_muse(session_id=self.muse_session)
+        self.router.claim_dot()
+        self.open_bridge(muse_enabled=True, grok_cli_enabled=True)
+        with closing(self.router.connect_ro()) as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM muse_outbox WHERE id=?", (crash_m["id"],)).fetchone()["state"],
+                "queued",
+            )
+            self.assertIsNone(
+                db.execute("SELECT dot_inflight_until FROM route_requests WHERE id=?", (r_crash_dot,)).fetchone()["dot_inflight_until"]
+            )
+
+    def test_idle_router_cli_and_muse_claims_avoid_write_locks_and_worker_uses_probe_if_due(self):
+        # 1. Idle claim_muse / claim_grok_cli / claim_grok_cli_reconcile never open write connections.
+        with patch.object(self.router, "connect", side_effect=AssertionError("unexpected write connect")):
+            self.assertIsNone(self.router.claim_muse(session_id=self.muse_session))
+            self.assertIsNone(self.router.claim_grok_cli(target=self.grok_target))
+            self.assertIsNone(self.router.claim_grok_cli_reconcile(target=self.grok_target))
+
+        # 2. route_worker("grok_cli") uses probe_if_due() and drains multiple backlog items in one pass.
+        for i in range(3):
+            self.http("POST", "/v2/requests", {"request_id": identifier(), "to": "grok", "text": f"积压{i}"}, role="muse")
+
+        wait_calls = []
+
+        def stop_on_wait(_target, _timeout):
+            wait_calls.append(_target)
+            self.bridge.stop.set()
+            return True
+
+        with patch.object(self.grok_cli, "probe_if_due", wraps=self.grok_cli.probe_if_due) as probe_due, \
+             patch.object(self.grok_cli, "probe_status", wraps=self.grok_cli.probe_status) as probe_force, \
+             patch.object(self.bridge, "wait_worker", side_effect=stop_on_wait):
+            self.bridge.route_worker("grok_cli")
+        self.assertEqual(len(self.grok_sent), 3)
+        self.assertEqual(wait_calls, ["grok_cli"])
+        self.assertEqual(probe_due.call_count, 1)
+        # Successful dispatches touched live probe cache, so probe_if_due skips redundant force probe.
+        self.assertEqual(probe_force.call_count, 0)
 
 
 if __name__ == "__main__":

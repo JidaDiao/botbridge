@@ -16,7 +16,10 @@ from gb_muse.dot_adapter import DotAdapter
 from gb_muse.grok_cli_adapter import (
     GrokCliAdapter,
     MAX_MESSAGE_BYTES,
+    PROBE_INTERVAL_SECONDS,
+    _bound_job_message,
     _bound_message,
+    _message_parts,
     format_message,
     header_line,
     probe_cli,
@@ -359,6 +362,138 @@ class GrokCliTransportTests(unittest.TestCase):
         self.assertEqual(send_via_cli(str(bad_utf8), self.bot_uuid, "x")[0], "unknown")
         self.assertEqual(reconcile_via_cli(str(bad_utf8), self.bot_uuid, header)[0], "error")
         self.assertFalse(probe_cli(str(bad_utf8), self.bot_uuid)["connected"])
+
+    def test_bound_job_message_preserves_header_and_reply_instructions(self):
+        req_id = "f" * 32
+        parent_id = "e" * 32
+        short_jobs = [
+            {"kind": "request", "source": "muse", "request_id": req_id, "text": "短正文"},
+            {"kind": "request", "source": "dot", "request_id": req_id, "reply_to": parent_id, "text": "带父请求"},
+            {"kind": "reply", "source": "muse", "request_id": req_id, "reply_kind": "answer", "text": "答复"},
+            {"kind": "reply", "source": "dot", "request_id": req_id, "reply_kind": "question", "text": "反问"},
+            {"kind": "notice", "source": "muse", "request_id": req_id, "reply_kind": "expired", "text": "通知"},
+        ]
+        for job in short_jobs:
+            self.assertEqual("".join(_message_parts(job)), format_message(job))
+            self.assertEqual(_bound_job_message(job), format_message(job))
+
+        long_req = {
+            "kind": "request",
+            "source": "muse",
+            "request_id": req_id,
+            "reply_to": parent_id,
+            "text": "汉" * 30_000,
+        }
+        bounded_req = _bound_job_message(long_req)
+        self.assertLessEqual(len(bounded_req.encode("utf-8")), MAX_MESSAGE_BYTES)
+        self.assertTrue(bounded_req.startswith(header_line(long_req)))
+        self.assertIn(f"[关联原请求：{parent_id}]", bounded_req)
+        self.assertIn("正文过长已截断", bounded_req)
+        self.assertIn("grok-outbound.json", bounded_req)
+        self.assertIn(f"--to muse --reply-to {req_id}", bounded_req)
+
+        long_question = {
+            "kind": "reply",
+            "source": "dot",
+            "request_id": req_id,
+            "reply_kind": "question",
+            "text": "测" * 30_000,
+        }
+        bounded_q = _bound_job_message(long_question)
+        self.assertLessEqual(len(bounded_q.encode("utf-8")), MAX_MESSAGE_BYTES)
+        self.assertTrue(bounded_q.startswith(header_line(long_question)))
+        self.assertIn("正文过长已截断", bounded_q)
+        self.assertIn(f"--to dot --reply-to {req_id}", bounded_q)
+
+        # Extreme prefix/suffix overflow still respects MAX_MESSAGE_BYTES via _bound_message fallback.
+        extreme_job = {
+            "kind": "request",
+            "source": "muse",
+            "request_id": req_id,
+            "reply_to": "x" * 70_000,
+            "text": "body",
+        }
+        bounded_extreme = _bound_job_message(extreme_job)
+        self.assertLessEqual(len(bounded_extreme.encode("utf-8")), MAX_MESSAGE_BYTES)
+
+    def test_reconcile_via_cli_after_cursor_and_full_fallback(self):
+        header = "[来源：Muse] [新委托] [request_id：" + ("c" * 32) + "]"
+        self.queue_responses(
+            # 1. Incremental --after hit -> returns immediately on 1st call.
+            {"rc": 0, "stdout": json.dumps({
+                "target": {"id": self.bot_uuid, "name": "Botbridge"},
+                "transcript": {"entries": [
+                    {"kind": "message", "role": "user", "id": "t51u", "content": header + "\n正文"},
+                ]},
+            })},
+            # 2. Incremental --after not_found -> falls back to full query and finds entry.
+            {"rc": 0, "stdout": json.dumps({
+                "target": {"id": self.bot_uuid, "name": "Botbridge"},
+                "transcript": {"entries": []},
+            })},
+            {"rc": 0, "stdout": json.dumps({
+                "target": {"id": self.bot_uuid, "name": "Botbridge"},
+                "transcript": {"entries": [
+                    {"kind": "message", "role": "user", "id": "t52u", "content": header + "\n全量命中"},
+                ]},
+            })},
+            # 3. Incremental --after error -> falls back to full query and finds entry.
+            {"rc": 1, "stdout": json.dumps({"error": "cursor expired"})},
+            {"rc": 0, "stdout": json.dumps({
+                "target": {"id": self.bot_uuid, "name": "Botbridge"},
+                "transcript": {"entries": [
+                    {"kind": "message", "role": "user", "id": "t53u", "content": header + "\n回退命中"},
+                ]},
+            })},
+            # 4. Unsafe after_id skips --after and executes single full query.
+            {"rc": 0, "stdout": json.dumps({
+                "target": {"id": self.bot_uuid, "name": "Botbridge"},
+                "transcript": {"entries": [
+                    {"kind": "message", "role": "user", "id": "t54u", "content": header + "\n直接全量"},
+                ]},
+            })},
+        )
+
+        self.assertEqual(
+            reconcile_via_cli(self.fake_gbot, self.bot_uuid, header, after_id="t50u"),
+            ("found", "t51u", None),
+        )
+        calls = self.recorded_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0]["argv"],
+            ["thread", "--gateway", "--no-history", "--after", "t50u", "--limit", "120", "--json", "--", self.bot_uuid],
+        )
+
+        self.assertEqual(
+            reconcile_via_cli(self.fake_gbot, self.bot_uuid, header, after_id="t50u"),
+            ("found", "t52u", None),
+        )
+        calls = self.recorded_calls()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            calls[2]["argv"],
+            ["thread", "--gateway", "--no-history", "--limit", "120", "--json", "--", self.bot_uuid],
+        )
+
+        self.assertEqual(
+            reconcile_via_cli(self.fake_gbot, self.bot_uuid, header, after_id="t50u"),
+            ("found", "t53u", None),
+        )
+        calls = self.recorded_calls()
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(
+            calls[4]["argv"],
+            ["thread", "--gateway", "--no-history", "--limit", "120", "--json", "--", self.bot_uuid],
+        )
+
+        self.assertEqual(
+            reconcile_via_cli(self.fake_gbot, self.bot_uuid, header, after_id="-bad"),
+            ("found", "t54u", None),
+        )
+        calls = self.recorded_calls()
+        self.assertEqual(len(calls), 6)
+        self.assertNotIn("--after", calls[5]["argv"])
 
 
 class GrokCliIntegrationTests(unittest.TestCase):
@@ -1065,7 +1200,7 @@ class GrokCliIntegrationTests(unittest.TestCase):
             return False
 
         self.grok_cli.dispatch = flaky_dispatch
-        with patch.object(self.bridge.stop, "wait", return_value=False):
+        with patch.object(self.bridge, "wait_worker", return_value=False):
             self.bridge.route_worker("grok_cli")
         self.assertEqual(calls["n"], 2)
 
@@ -1290,6 +1425,144 @@ class GrokCliIntegrationTests(unittest.TestCase):
         self.timestamp += 5
         self.assertTrue(boundary_adapter.probe_status(force=False)["connected"])
         self.assertEqual(boundary_calls["count"], 2)
+
+    def test_dispatch_truncation_probe_if_due_offline_cooldown_and_reconcile_touch_probe(self):
+        # 1. dispatch_one uses _bound_job_message so oversized payload keeps header and tail intact.
+        long_req = identifier()
+        status_long, _ = self.http("POST", "/v2/requests", {
+            "request_id": long_req, "to": "grok", "text": "占位正文",
+        }, role="muse")
+        self.assertEqual(status_long, 200)
+        with closing(self.router.connect()) as db, db:
+            db.execute("UPDATE grok_outbox SET text=? WHERE request_id=?", ("长" * 30_000, long_req))
+        self.assertTrue(self.grok_cli.dispatch())
+        sent_text = self.grok_sent[-1][1]
+        self.assertLessEqual(len(sent_text.encode("utf-8")), MAX_MESSAGE_BYTES)
+        self.assertTrue(sent_text.startswith(f"[来源：Muse] [新委托] [request_id：{long_req}]"))
+        self.assertIn("正文过长已截断", sent_text)
+        self.assertIn(f"--to muse --reply-to {long_req}", sent_text)
+
+        # 2. probe_if_due skips redundant probes after _touch_live_probe() within PROBE_INTERVAL_SECONDS,
+        #    and probes normally when due, offline, or debouncing a transient failure.
+        probe_state_file = self.directory / "probe-if-due-state.json"
+        probe_state_file.write_text(json.dumps({
+            "calls": [],
+            "responses": [
+                {"rc": 0, "stdout": json.dumps([{"id": self.grok_target, "name": "Botbridge", "kind": "bot"}])},
+                {"rc": 0, "stdout": json.dumps([{"id": self.grok_target, "name": "Botbridge", "kind": "bot"}])},
+                {"rc": 1, "stderr": "socket hang up"},
+                {"rc": 1, "stderr": "socket hang up"},
+                {"rc": 0, "stdout": json.dumps([{"id": self.grok_target, "name": "Botbridge", "kind": "bot"}])},
+            ],
+        }), encoding="utf-8")
+        fake_gbot = make_fake_gbot(self.directory, probe_state_file)
+        due_adapter = GrokCliAdapter(
+            self.router, self.grok_target, command=fake_gbot, probe=probe_cli, now=self.now,
+        )
+
+        self.assertTrue(due_adapter.probe_if_due()["connected"])
+        self.assertEqual(len(json.loads(probe_state_file.read_text(encoding="utf-8"))["calls"]), 1)
+
+        self.timestamp += 20
+        due_adapter._touch_live_probe()
+        self.timestamp += PROBE_INTERVAL_SECONDS - 1
+        self.assertTrue(due_adapter.probe_if_due()["connected"])
+        self.assertEqual(len(json.loads(probe_state_file.read_text(encoding="utf-8"))["calls"]), 1)
+
+        self.timestamp += 1
+        self.assertTrue(due_adapter.probe_if_due()["connected"])
+        self.assertEqual(len(json.loads(probe_state_file.read_text(encoding="utf-8"))["calls"]), 2)
+
+        # Transient failure keeps cached connected=True, but _consecutive_probe_failures != 0 forces probe.
+        self.timestamp += PROBE_INTERVAL_SECONDS
+        self.assertTrue(due_adapter.probe_if_due()["connected"])  # transient blip #1
+        self.assertEqual(len(json.loads(probe_state_file.read_text(encoding="utf-8"))["calls"]), 3)
+        self.assertFalse(due_adapter.probe_if_due()["connected"])  # transient blip #2 -> offline
+        self.assertEqual(len(json.loads(probe_state_file.read_text(encoding="utf-8"))["calls"]), 4)
+        # Offline cache never skips probe_if_due.
+        self.assertTrue(due_adapter.probe_if_due()["connected"])
+        self.assertEqual(len(json.loads(probe_state_file.read_text(encoding="utf-8"))["calls"]), 5)
+
+        # 3. Offline cooldown prevents hammering gbot send across queued backlog,
+        #    and resumes immediately when cooldown expires or probe recovers online.
+        backlog_ids = [identifier(), identifier(), identifier()]
+        for rid in backlog_ids:
+            self.http("POST", "/v2/requests", {"request_id": rid, "to": "grok", "text": f"积压-{rid}"}, role="muse")
+        sent_before = len(self.grok_sent)
+        self.grok_outcomes = [
+            ("offline", None, "EXPIRED_DESCRIPTOR"),
+            ("offline", None, "EXPIRED_DESCRIPTOR"),
+            ("accepted", "t_ok1", None),
+            ("accepted", "t_ok2", None),
+            ("accepted", "t_ok3", None),
+        ]
+
+        # 1st attempt hits offline -> 2s cooldown.
+        self.assertTrue(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 1)
+        self.timestamp += 1
+        self.assertFalse(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 1)
+
+        # Cooldown expires at +2s -> 2nd attempt hits offline -> 4s cooldown.
+        self.timestamp += 1
+        self.assertTrue(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 2)
+        self.timestamp += 3
+        self.assertFalse(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 2)
+
+        # Probe comes back online -> immediately clears cooldown so dispatch succeeds without waiting.
+        self.grok_connected = True
+        self.assertTrue(self.grok_cli.probe_status(force=True)["connected"])
+        self.assertEqual((self.grok_cli._offline_streak, self.grok_cli._offline_until), (0, 0.0))
+        self.assertTrue(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 3)
+        self.assertTrue(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 4)
+        self.timestamp += 1  # job1's own SQLite next_attempt reaches +6s
+        self.assertTrue(self.grok_cli.dispatch())
+        self.assertEqual(len(self.grok_sent), sent_before + 5)
+
+        # 4. reconcile_one passes after_id when using reconcile_via_cli and refreshes _touch_live_probe on accepted.
+        rec_state_file = self.directory / "reconcile-one-state.json"
+        rec_req = identifier()
+        rec_header = header_line({"kind": "request", "source": "muse", "request_id": rec_req})
+        rec_state_file.write_text(json.dumps({
+            "calls": [],
+            "responses": [
+                {"rc": 0, "stdout": json.dumps({
+                    "target": {"id": self.grok_target, "name": "Botbridge"},
+                    "transcript": {"entries": [
+                        {"kind": "message", "role": "user", "id": "t_rec_99", "content": rec_header + "\n增量核对"},
+                    ]},
+                })},
+            ],
+        }), encoding="utf-8")
+        rec_gbot = make_fake_gbot(self.directory, rec_state_file)
+        self.http("POST", "/v2/requests", {"request_id": rec_req, "to": "grok", "text": "核对刷新探针"}, role="muse")
+        uncertain_job = self.router.claim_grok_cli(target=self.grok_target)
+        self.router.grok_cli_delivery(uncertain_job["id"], "unknown", error="send_timeout")
+        self.timestamp += 5
+
+        rec_adapter = GrokCliAdapter(
+            self.router, self.grok_target, command=rec_gbot,
+            reconcile=reconcile_via_cli, probe=self.probe_grok, now=self.now,
+        )
+        # Seed offline cooldown & stale probe to verify reconcile_one clears cooldown and touches live probe.
+        rec_adapter._offline_streak = 2
+        rec_adapter._offline_until = self.timestamp + 10
+        with patch.object(self.router, "last_grok_cli_message_id", create=True, return_value="t50u") as cursor_mock:
+            self.assertTrue(rec_adapter.reconcile_one())
+        cursor_mock.assert_called_once_with(self.grok_target)
+        rec_calls = json.loads(rec_state_file.read_text(encoding="utf-8"))["calls"]
+        self.assertEqual(len(rec_calls), 1)
+        self.assertIn("--after", rec_calls[0]["argv"])
+        self.assertIn("t50u", rec_calls[0]["argv"])
+        self.assertEqual((rec_adapter._offline_streak, rec_adapter._offline_until), (0, 0.0))
+        with closing(self.router.connect()) as db:
+            st = db.execute("SELECT probe_connected, probe_at FROM grok_cli_status WHERE slot=1").fetchone()
+        self.assertEqual((st["probe_connected"], st["probe_at"]), (1, self.timestamp))
 
 
 if __name__ == "__main__":

@@ -44,6 +44,9 @@ def dns_cname_response():
     return response
 
 class DotPublicDnsTests(unittest.TestCase):
+    def setUp(self):
+        dot_events.clear_dns_cache()
+
     def test_native_public_resolution_uses_no_doh(self):
         deadline = time.monotonic() + 5
         with patch.object(dot_events, "_resolve", return_value=PUBLIC_IPS) as native, \
@@ -190,3 +193,64 @@ class DotPublicDnsTests(unittest.TestCase):
                     dot_events.resolve_openai_callback(OPENAI_HOST, deadline)
         finally:
             release.set()
+
+    def test_doh_fallback_caches_records_for_subsequent_calls(self):
+        payload = json.dumps(dns_cname_response()).encode()
+        deadline = time.monotonic() + 5
+        with patch.object(dot_events, "_resolve", side_effect=dot_events.CallbackError("unsafe_callback")) as native, \
+             patch.object(dot_events, "_request", return_value=(200, payload)) as request:
+            first = dot_events.resolve_openai_callback(OPENAI_HOST, deadline)
+            second = dot_events.resolve_openai_callback(OPENAI_HOST, deadline)
+        self.assertEqual(first, PUBLIC_IPS)
+        self.assertEqual(second, PUBLIC_IPS)
+        self.assertIsNot(first, second)
+        self.assertEqual(native.call_count, 2)
+        request.assert_called_once()
+
+    def test_doh_cache_expires_after_min_ttl_and_caps_max_ttl(self):
+        payload = json.dumps(dns_cname_response()).encode()
+        clock = [100.0]
+        with patch.object(dot_events.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(dot_events, "_resolve", side_effect=dot_events.CallbackError("unsafe_callback")), \
+             patch.object(dot_events, "_request", return_value=(200, payload)) as request:
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, 1000.0), PUBLIC_IPS)
+            clock[0] = 129.0
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, 1000.0), PUBLIC_IPS)
+            clock[0] = 130.0
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, 1000.0), PUBLIC_IPS)
+        self.assertEqual(request.call_count, 2)
+
+        dot_events.clear_dns_cache()
+        long_ttl = dns_response()
+        for record in long_ttl["Answer"]:
+            record["TTL"] = 300
+        long_payload = json.dumps(long_ttl).encode()
+        clock[0] = 200.0
+        with patch.object(dot_events.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(dot_events, "_resolve", side_effect=dot_events.CallbackError("unsafe_callback")), \
+             patch.object(dot_events, "_request", return_value=(200, long_payload)) as request:
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, 1000.0), PUBLIC_IPS)
+            clock[0] = 259.0
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, 1000.0), PUBLIC_IPS)
+            clock[0] = 260.0
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, 1000.0), PUBLIC_IPS)
+        self.assertEqual(request.call_count, 2)
+
+    def test_doh_zero_ttl_is_not_cached(self):
+        zero_ttl = dns_response()
+        zero_ttl["Answer"][0]["TTL"] = 0
+        payload = json.dumps(zero_ttl).encode()
+        deadline = time.monotonic() + 5
+        with patch.object(dot_events, "_resolve", side_effect=dot_events.CallbackError("unsafe_callback")), \
+             patch.object(dot_events, "_request", return_value=(200, payload)) as request:
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, deadline), PUBLIC_IPS)
+            self.assertEqual(dot_events.resolve_openai_callback(OPENAI_HOST, deadline), PUBLIC_IPS)
+        self.assertEqual(request.call_count, 2)
+
+    def test_ssl_context_reuses_default_verified_context(self):
+        first = dot_events._ssl_context()
+        second = dot_events._ssl_context()
+        self.assertIsInstance(first, ssl.SSLContext)
+        self.assertIs(first, second)
+        self.assertTrue(first.check_hostname)
+        self.assertEqual(first.verify_mode, ssl.CERT_REQUIRED)

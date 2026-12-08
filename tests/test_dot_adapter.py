@@ -465,7 +465,49 @@ class DotAdapterTests(unittest.TestCase):
         sub_calls = []
         self.adapter.subscription = lambda ev=EVENT: (sub_calls.append(ev), orig_sub(ev))[1]
         try:
-            self.adapter.dispatch_one_reply()
+            self.assertTrue(self.adapter.dispatch_one_reply())
         finally:
             self.adapter.subscription = orig_sub
         self.assertEqual(len(sub_calls), 2)
+
+    def test_sqlite_wal_mode_and_dispatch_boolean_return(self):
+        with closing(self.adapter.connect()) as db:
+            mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+            busy_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+        self.assertEqual(busy_timeout, 5000)
+
+        # Unsubscribed or empty queue returns False.
+        self.assertFalse(self.adapter.dispatch())
+        self.rpc("events/subscribe", self.subscription(name=EVENT))
+        self.rpc("events/subscribe", self.subscription(name=REPLY_EVENT))
+        self.assertFalse(self.adapter.dispatch())
+
+        # Busy dispatch_lock returns False without claiming.
+        self.router.claim_dot.reset_mock()
+        self.router.claim_dot_reply.reset_mock()
+        self.assertTrue(self.adapter.dispatch_lock.acquire(blocking=False))
+        try:
+            self.assertFalse(self.adapter.dispatch())
+        finally:
+            self.adapter.dispatch_lock.release()
+        self.router.claim_dot.assert_not_called()
+        self.router.claim_dot_reply.assert_not_called()
+
+        # Delivering a request event returns True, then False once drained.
+        self.router.claim_dot.side_effect = [{
+            "request_id": self.request_id, "source": "muse", "text": "单测消息",
+            "reply_to": None, "reply_token": self.reply_token, "created": self.now,
+        }, None]
+        self.assertTrue(self.adapter.dispatch())
+        self.assertFalse(self.adapter.dispatch())
+
+        # Delivering a reply event returns True, then False once drained.
+        self.router.claim_dot.side_effect = None
+        self.router.claim_dot.return_value = None
+        self.router.claim_dot_reply.side_effect = [{
+            "request_id": self.followup_id, "target": "grok", "state": "answered",
+            "reply": "已回复", "reply_kind": "answer", "error": None, "created": self.now,
+        }, None]
+        self.assertTrue(self.adapter.dispatch())
+        self.assertFalse(self.adapter.dispatch())

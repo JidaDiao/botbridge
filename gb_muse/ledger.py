@@ -115,6 +115,7 @@ class Ledger:
         db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
         db.row_factory = sqlite3.Row
         try:
+            db.execute("PRAGMA busy_timeout=5000")
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
             if write:
@@ -222,6 +223,18 @@ class Ledger:
         return {"state": "ended"}
 
     def next_wake(self):
+        with self.transaction(write=False) as db:
+            if db.execute("SELECT 1 FROM runs WHERE phase IN ('sending','unknown','accepted','active') LIMIT 1").fetchone():
+                return None
+            ready = db.execute("""
+                SELECT 1 FROM runs w
+                JOIN requests r ON r.id=w.first_id WHERE w.phase='queued'
+                AND (w.retry_at IS NULL OR w.retry_at<=:now)
+                AND NOT EXISTS (SELECT 1 FROM runs WHERE phase='rejected' AND retry_at>:now)
+                LIMIT 1
+            """, {"now": self.now()}).fetchone()
+            if not ready:
+                return None
         with self.transaction() as db:
             if db.execute("SELECT 1 FROM runs WHERE phase IN ('sending','unknown','accepted','active')").fetchone():
                 return None
@@ -292,6 +305,25 @@ class Ledger:
         return row
 
     def pull(self, wake, token, owner, operation, limit):
+        with self.transaction(write=False) as db:
+            run = db.execute("SELECT * FROM runs WHERE id=?", (wake,)).fetchone()
+            if not run or not secrets.compare_digest(run["secret"], token):
+                raise Rejected("invalid_run_credential", 401)
+            if run["owner"] is not None and run["owner"] != owner:
+                raise Rejected("helper_ownership_conflict", 403)
+            if run["owner"] == owner:
+                prior = db.execute("SELECT wake FROM pulls WHERE op=?", (operation,)).fetchone()
+                if prior and prior["wake"] != wake:
+                    raise Rejected("pull_id_conflict")
+                if not prior:
+                    if run["phase"] in ("released", "closing", "rejected"):
+                        return {"state": "closed"}
+                    has_pending = db.execute(
+                        "SELECT 1 FROM requests WHERE wake=? AND claim IS NULL LIMIT 1",
+                        (wake,),
+                    ).fetchone()
+                    if not has_pending:
+                        return {"state": "pending"}
         with self.transaction() as db:
             run = self.auth_run(db, wake, token, owner, register=True)
             prior = db.execute("SELECT wake FROM pulls WHERE op=?", (operation,)).fetchone()
@@ -352,44 +384,56 @@ class Ledger:
         return {"state": "result", "request_id": row["id"], "result_id": row["result_id"],
                 "kind": row["kind"], "text": row["answer"], "saved": row["saved"]}
 
+    def _decide_view(self, row, request_id, *, recovery=False, status=None):
+        if row["result_id"] and (recovery or not row["wait_end"]):
+            return ("return", self.result(row))
+        if row["wait_end"]:
+            return ("return", {"state": row["wait_end"], "request_id": request_id})
+        if row["phase"] == "active":
+            if row["accepted"] is None:
+                return ("return", {"state": "queued", "request_id": request_id, "wake_state": row["phase"]})
+            return ("return", {"state": "waiting", "request_id": request_id})
+        now = self.now()
+        if row["phase"] == "rejected":
+            end = "webhook_rejected"
+        elif row["phase"] == "released" and row["accepted"] is None:
+            end = "delivery_expired"
+        elif row["accepted"] is None:
+            if now < row["submitted"] + self.delivery_seconds:
+                return ("return", {"state": "queued", "request_id": request_id, "wake_state": row["phase"]})
+            end = "delivery_unknown" if row["phase"] in ("sending", "unknown") else "delivery_expired"
+        else:
+            due = row["check_after"] or row["accepted"] + self.reply_seconds
+            if now < due:
+                return ("return", {"state": "waiting", "request_id": request_id})
+            if row["phase"] == "released":
+                end = "work_ended_no_reply"
+            elif status is None:
+                return ("return", {"state": "check_due", "request_id": request_id,
+                                   "wake": row["wake"], "platform_id": row["platform_id"]})
+            else:
+                work = self.trusted(status, row["wake"], row["platform_id"], request_id)
+                if work and work.get("state") == "working":
+                    return ("write_check_after", now + self.status_age)
+                end = "work_ended_no_reply" if work and work.get("state") == "ended" else "work_unknown"
+        return ("write_end", end)
+
     def view(self, request_id, *, recovery=False, status=None):
+        with self.transaction(write=False) as db:
+            row = self.request(db, request_id)
+            action, value = self._decide_view(row, request_id, recovery=recovery, status=status)
+            if action == "return":
+                return value
         with self.transaction() as db:
             row = self.request(db, request_id)
-            if row["result_id"] and (recovery or not row["wait_end"]):
-                return self.result(row)
-            if row["wait_end"]:
-                return {"state": row["wait_end"], "request_id": request_id}
-            if row["phase"] == "active":
-                if row["accepted"] is None:
-                    return {"state": "queued", "request_id": request_id, "wake_state": row["phase"]}
-                return {"state": "waiting", "request_id": request_id}
-            now = self.now()
-            if row["phase"] == "rejected":
-                end = "webhook_rejected"
-            elif row["phase"] == "released" and row["accepted"] is None:
-                end = "delivery_expired"
-            elif row["accepted"] is None:
-                if now < row["submitted"] + self.delivery_seconds:
-                    return {"state": "queued", "request_id": request_id, "wake_state": row["phase"]}
-                end = "delivery_unknown" if row["phase"] in ("sending", "unknown") else "delivery_expired"
-            else:
-                due = row["check_after"] or row["accepted"] + self.reply_seconds
-                if now < due:
-                    return {"state": "waiting", "request_id": request_id}
-                if row["phase"] == "released":
-                    end = "work_ended_no_reply"
-                elif status is None:
-                    return {"state": "check_due", "request_id": request_id,
-                            "wake": row["wake"], "platform_id": row["platform_id"]}
-                else:
-                    work = self.trusted(status, row["wake"], row["platform_id"], request_id)
-                    if work and work.get("state") == "working":
-                        db.execute("UPDATE requests SET check_after=? WHERE id=?",
-                                   (now + self.status_age, request_id))
-                        return {"state": "waiting", "request_id": request_id, "extended": True}
-                    end = "work_ended_no_reply" if work and work.get("state") == "ended" else "work_unknown"
-            db.execute("UPDATE requests SET wait_end=? WHERE id=?", (end, request_id))
-            return {"state": end, "request_id": request_id}
+            action, value = self._decide_view(row, request_id, recovery=recovery, status=status)
+            if action == "return":
+                return value
+            if action == "write_check_after":
+                db.execute("UPDATE requests SET check_after=? WHERE id=?", (value, request_id))
+                return {"state": "waiting", "request_id": request_id, "extended": True}
+            db.execute("UPDATE requests SET wait_end=? WHERE id=?", (value, request_id))
+            return {"state": value, "request_id": request_id}
 
     def peek(self, request_id):
         with self.transaction(write=False) as db:
@@ -454,6 +498,15 @@ class Ledger:
             return dict(row) if row else None
 
     def advance_idle_run(self):
+        cutoff = self.now() - HELPER_IDLE_SECONDS
+        with self.transaction(write=False) as db:
+            candidate = db.execute("""
+                SELECT 1 FROM runs WHERE phase='active'
+                AND coalesce(muse_idle_closed_at,last_activity,created) <= ?
+                LIMIT 1
+            """, (cutoff,)).fetchone()
+            if not candidate:
+                return False
         with self.transaction() as db:
             now = self.now()
             # Submission and idle transitions share the same transaction boundary.

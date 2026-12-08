@@ -169,7 +169,8 @@ def emit(data, stream=sys.stdout):
 class Journal:
     def __init__(self, path):
         self.path = path
-        with closing(sqlite3.connect(path)) as db, db:
+        with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS operations (
                 id TEXT PRIMARY KEY, route TEXT NOT NULL, payload TEXT NOT NULL,
@@ -180,22 +181,27 @@ class Journal:
                 if column not in columns:
                     db.execute(f"ALTER TABLE operations ADD COLUMN {column} TEXT")
 
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.execute("PRAGMA busy_timeout=5000")
+        return db
+
     def save(self, route, payload, *, target=None):
         operation = secrets.token_hex(16)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("INSERT INTO operations (id,route,payload,created,target) VALUES (?,?,?,?,?)",
                        (operation, route, json.dumps(payload, ensure_ascii=False), time.time(), target))
         return operation
 
     def route(self, operation):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self.connect()) as db:
             row = db.execute("SELECT route FROM operations WHERE id=?", (operation,)).fetchone()
         if not row:
             raise ValueError("operation_not_found_in_journal")
         return row[0]
 
     def load(self, operation, *, target=None, original_target=None, ack_only=False):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT route,payload,target,stdout_result FROM operations WHERE id=?", (operation,)).fetchone()
             if not row:
@@ -223,23 +229,23 @@ class Journal:
             return route, payload
 
     def record_stdout(self, operation, result_id):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("UPDATE operations SET stdout_result=?,complete=0 WHERE id=? AND stdout_result IS NULL",
                        (result_id, operation))
 
     def done(self, operation):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("UPDATE operations SET complete=1 WHERE id=?", (operation,))
 
     def incomplete(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self.connect()) as db:
             rows = db.execute("""
                 SELECT id,route FROM operations WHERE complete=0 ORDER BY created
             """).fetchall()
         return [{"operation": key, "route": route} for key, route in rows]
 
     def owner(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS identity (slot INTEGER PRIMARY KEY, owner TEXT)")
             db.execute("INSERT OR IGNORE INTO identity VALUES (1,?)", (secrets.token_hex(16),))
             return db.execute("SELECT owner FROM identity WHERE slot=1").fetchone()[0]

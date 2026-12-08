@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 from io import BytesIO
 import json
@@ -411,6 +412,13 @@ class RoutedClientTests(unittest.TestCase):
             code = client.perform("grok", "ask", self.ask("dot", reply_to="a" * 32), outbound, self.journal)
         self.assertEqual(code, 1)
         self.assertIn("--to", emit.call_args.args[0]["message"])
+
+    def test_journal_enables_wal_and_busy_timeout(self):
+        with closing(self.journal.connect()) as db:
+            mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+            busy_timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+        self.assertEqual(busy_timeout, 5000)
 
 
 if __name__ == "__main__":

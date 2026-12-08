@@ -40,53 +40,78 @@ def _clean_error(value, default="muse_gadget_error"):
     return (cleaned or default)[:120]
 
 
-def format_message(job):
-    """Format an outbound Muse message with explicit origin and request ID."""
+def _message_parts(job):
+    """Split an outbound Muse message into (prefix, body, suffix) for body-only truncation."""
     source = job["source"]
     source_label = SOURCE_LABELS.get(source, source)
     request_id = job["request_id"]
     kind = job["kind"]
+    body = job["text"]
     if kind == "request":
-        lines = [f"[来源：{source_label}] [新委托] [request_id：{request_id}]"]
+        header_lines = [f"[来源：{source_label}] [新委托] [request_id：{request_id}]"]
         if job.get("reply_to"):
-            lines.append(f"[关联原请求：{job['reply_to']}]")
-        lines.append(job["text"])
-        lines.append(
-            f"\n[回传说明：完成后请通过 Botbridge 客户端回复，携带 --to {source} --reply-to {request_id}]"
+            header_lines.append(f"[关联原请求：{job['reply_to']}]")
+        prefix = "\n".join(header_lines) + "\n"
+        suffix = (
+            f"\n\n[回传说明：完成后请通过 Botbridge 客户端回复，携带 --to {source} --reply-to {request_id}]"
         )
-        return "\n".join(lines)
+        return prefix, body, suffix
     if kind == "reply":
         reply_kind = job.get("reply_kind") or "answer"
         label = REPLY_LABELS.get(reply_kind, "答复")
-        lines = [f"[来源：{source_label}] [{label}] [request_id：{request_id}]", job["text"]]
+        prefix = f"[来源：{source_label}] [{label}] [request_id：{request_id}]\n"
+        suffix = ""
         if reply_kind in ("question", "late_question"):
-            lines.append(
-                f"\n[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
+            suffix = (
+                f"\n\n[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
             )
-        return "\n".join(lines)
+        return prefix, body, suffix
     reason = job.get("reply_kind") or "failed"
     tag = "投递超时" if reason == "expired" else "投递失败"
-    return f"[来源：{source_label}] [{tag}] [request_id：{request_id}]\n{job['text']}"
+    prefix = f"[来源：{source_label}] [{tag}] [request_id：{request_id}]\n"
+    return prefix, body, ""
 
 
-def _bound_message(session_id, message):
-    payload = {"session_id": session_id, "message": message}
-    raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    if len(raw) <= MAX_REQUEST_LINE:
-        return payload
-    low, high = 0, len(message)
-    best = TRUNCATION_SUFFIX
+def format_message(job):
+    """Format an outbound Muse message with explicit origin and request ID."""
+    prefix, body, suffix = _message_parts(job)
+    return prefix + body + suffix
+
+
+def _encoded_line_bytes(session_id, message):
+    return (json.dumps({"session_id": session_id, "message": message}, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _truncate_within_limit(session_id, prefix, body, suffix):
+    low, high = 0, len(body)
+    best = prefix + TRUNCATION_SUFFIX + suffix
     while low <= high:
         mid = (low + high) // 2
-        candidate = message[:mid] + TRUNCATION_SUFFIX
-        encoded = (json.dumps({"session_id": session_id, "message": candidate},
-                              ensure_ascii=False) + "\n").encode("utf-8")
-        if len(encoded) <= MAX_REQUEST_LINE:
+        candidate = prefix + body[:mid] + TRUNCATION_SUFFIX + suffix
+        if len(_encoded_line_bytes(session_id, candidate)) <= MAX_REQUEST_LINE:
             best = candidate
             low = mid + 1
         else:
             high = mid - 1
-    return {"session_id": session_id, "message": best}
+    return best
+
+
+def _bound_message(session_id, message):
+    payload = {"session_id": session_id, "message": message}
+    if len(_encoded_line_bytes(session_id, message)) <= MAX_REQUEST_LINE:
+        return payload
+    return {"session_id": session_id, "message": _truncate_within_limit(session_id, "", message, "")}
+
+
+def _bound_job_message(session_id, job):
+    """Bound an outbound job message by truncating only its body when exceeding MAX_REQUEST_LINE."""
+    prefix, body, suffix = _message_parts(job)
+    full = prefix + body + suffix
+    if len(_encoded_line_bytes(session_id, full)) <= MAX_REQUEST_LINE:
+        return full
+    if len(_encoded_line_bytes(session_id, prefix + TRUNCATION_SUFFIX + suffix)) > MAX_REQUEST_LINE:
+        return _bound_message(session_id, full)["message"]
+    return _truncate_within_limit(session_id, prefix, body, suffix)
 
 
 def _exchange(socket_path, payload, timeout):
@@ -164,6 +189,11 @@ class MuseAdapter:
         self.dispatch_lock = threading.Lock()
         self._probe_lock = threading.Lock()
         self._probe_cache = None
+        self._probe_in_flight = False
+        self._probe_generation = 0
+        self._last_muse_name = None
+        self._offline_streak = 0
+        self._offline_until = 0.0
 
     def probe_status(self, *, force=False):
         with self._probe_lock:
@@ -172,9 +202,55 @@ class MuseAdapter:
                 cached_at, cached = self._probe_cache
                 if 0 <= now - cached_at < PROBE_CACHE_SECONDS:
                     return dict(cached)
+            if self._probe_in_flight:
+                if self._probe_cache is not None:
+                    return dict(self._probe_cache[1])
+                return {"connected": False, "muse_name": None, "error": "probe_pending"}
+            # Release _probe_lock before blocking socket I/O so _touch_live_probe()
+            # and cached /v2/health reads are never stalled behind a slow probe.
+            self._probe_in_flight = True
+            gen = self._probe_generation
+
+        try:
             live = self.probe(self.socket_path)
+        except BaseException:
+            with self._probe_lock:
+                self._probe_in_flight = False
+            raise
+
+        with self._probe_lock:
+            try:
+                observed_at = self.now()
+                if live.get("connected"):
+                    self._probe_generation += 1
+                    if live.get("muse_name"):
+                        self._last_muse_name = live["muse_name"]
+                    self._probe_cache = (observed_at, dict(live))
+                    self._offline_streak = 0
+                    self._offline_until = 0.0
+                    return dict(live)
+                if (
+                    self._probe_generation != gen
+                    and self._probe_cache is not None
+                    and self._probe_cache[1].get("connected")
+                ):
+                    return dict(self._probe_cache[1])
+                self._probe_generation += 1
+                self._probe_cache = (observed_at, dict(live))
+                return dict(live)
+            finally:
+                self._probe_in_flight = False
+
+    def _touch_live_probe(self):
+        with self._probe_lock:
+            self._probe_generation += 1
+            cached = self._probe_cache[1] if self._probe_cache is not None else {}
+            live = {
+                "connected": True,
+                "muse_name": cached.get("muse_name") or self._last_muse_name,
+                "error": None,
+            }
             self._probe_cache = (self.now(), dict(live))
-            return dict(live)
 
     def dispatch(self):
         # Deliver one claimed outbox item at a time per process so retries and
@@ -187,14 +263,25 @@ class MuseAdapter:
             self.dispatch_lock.release()
 
     def dispatch_one(self):
+        if self.now() < self._offline_until:
+            return False
         job = self.router.claim_muse(session_id=self.session_id)
         if job is None:
             return False
-        text = format_message(job)
+        text = _bound_job_message(self.session_id, job)
         outcome, message_id, error = self.deliver(self.socket_path, self.session_id, text)
+        if outcome == "offline":
+            self._offline_streak += 1
+            delay = min(15, 2 ** min(self._offline_streak, 4))
+            self._offline_until = self.now() + delay
+        elif outcome in ("accepted", "retry", "failed"):
+            self._offline_streak = 0
+            self._offline_until = 0.0
         final_outcome, final_error = self.router.muse_delivery(
             job["id"], outcome, message_id=message_id, error=error
         )
+        if outcome == "accepted":
+            self._touch_live_probe()
         if final_outcome == "accepted":
             LOG.info("muse_delivery_accepted request=%s kind=%s source=%s",
                      job["request_id"], job["kind"], job["source"])

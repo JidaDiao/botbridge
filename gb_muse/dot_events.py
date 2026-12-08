@@ -24,7 +24,12 @@ _PUBLIC_DNS_HOST = "cloudflare-dns.com"
 _PUBLIC_DNS_PATH = "/dns-query?name=connectors.api.openai.com&type=A"
 _DNS_JSON = "application/dns-json"
 _MAX_CNAME_LINKS = 4
+_MAX_DOH_CACHE_SECONDS = 60.0
 _DNS_WORKERS = threading.BoundedSemaphore(8)
+_SSL_CONTEXT = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+_DOH_CACHE = {}
+_DOH_CACHE_LOCK = threading.Lock()
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HEADER_ID = re.compile(r"[a-zA-Z0-9._-]{1,128}")
 _PUBLIC_V6 = ipaddress.ip_network("2000::/3")
@@ -170,8 +175,22 @@ def _interrupt(sock):
         pass
 
 
+def _ssl_context():
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def clear_dns_cache():
+    with _DOH_CACHE_LOCK:
+        _DOH_CACHE.clear()
+
+
 def _request(host, path, addresses, deadline, *, method, headers, payload=None, content_type=None):
-    context = ssl.create_default_context()
+    context = _ssl_context()
     connection = http.client.HTTPSConnection(host, timeout=_remaining(deadline), context=context)
     timer = None
     try:
@@ -253,6 +272,8 @@ def _dns_record(record):
 def _a_records_for_callback(answers):
     aliases = {}
     owners = {}
+    alias_ttls = {}
+    owner_ttls = {}
     for record in answers:
         owner, record_type = _dns_record(record)
         ttl = record.get("TTL")
@@ -263,6 +284,7 @@ def _a_records_for_callback(answers):
             target = _dns_name(data)
             if aliases.setdefault(owner, target) != target:
                 raise ValueError
+            alias_ttls[owner] = min(alias_ttls[owner], ttl) if owner in alias_ttls else ttl
         elif record_type == 1:
             address = ipaddress.IPv4Address(data)
             if not _public(address):
@@ -270,6 +292,7 @@ def _a_records_for_callback(answers):
             addresses = owners.setdefault(owner, [])
             if address not in addresses:
                 addresses.append(address)
+            owner_ttls[owner] = min(owner_ttls[owner], ttl) if owner in owner_ttls else ttl
         else:
             raise ValueError
 
@@ -277,17 +300,22 @@ def _a_records_for_callback(answers):
     # A records. Unrelated records and A data on alias owners are ambiguous.
     owner = _OPENAI_CALLBACK_HOST
     visited = set()
+    min_ttl = None
     while owner in aliases:
         if owner in visited or len(visited) >= _MAX_CNAME_LINKS:
             raise ValueError
         visited.add(owner)
+        ttl = alias_ttls[owner]
+        min_ttl = ttl if min_ttl is None else min(min_ttl, ttl)
         owner = aliases[owner]
     if len(visited) != len(aliases) or owners.keys() != {owner}:
         raise ValueError
-    return owners[owner]
+    terminal_ttl = owner_ttls[owner]
+    min_ttl = terminal_ttl if min_ttl is None else min(min_ttl, terminal_ttl)
+    return owners[owner], min_ttl
 
 
-def _public_dns_addresses(raw):
+def _public_dns_records(raw) -> tuple[list[ipaddress.IPv4Address], int]:
     try:
         response = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
                               parse_constant=_invalid_json_constant)
@@ -305,6 +333,10 @@ def _public_dns_addresses(raw):
         raise CallbackError("unsafe_callback") from None
 
 
+def _public_dns_addresses(raw):
+    return _public_dns_records(raw)[0]
+
+
 def resolve_openai_callback(host, deadline):
     """Optionally recover public A records from unusable system DNS for this one callback."""
     try:
@@ -312,6 +344,15 @@ def resolve_openai_callback(host, deadline):
     except CallbackError as exc:
         if host != _OPENAI_CALLBACK_HOST or exc.reason != "unsafe_callback":
             raise
+
+    now = time.monotonic()
+    with _DOH_CACHE_LOCK:
+        cached = _DOH_CACHE.get(host)
+        if cached is not None:
+            expires_monotonic, cached_addresses = cached
+            if expires_monotonic > now:
+                return list(cached_addresses)
+            _DOH_CACHE.pop(host, None)
 
     def query():
         return _request(_PUBLIC_DNS_HOST, _PUBLIC_DNS_PATH, None, deadline,
@@ -328,7 +369,12 @@ def resolve_openai_callback(host, deadline):
     _remaining(deadline)
     if status != 200 or raw is None:
         raise CallbackError("unsafe_callback")
-    return _public_dns_addresses(raw)
+    addresses, min_ttl = _public_dns_records(raw)
+    if min_ttl > 0:
+        expires_at = time.monotonic() + min(min_ttl, _MAX_DOH_CACHE_SECONDS)
+        with _DOH_CACHE_LOCK:
+            _DOH_CACHE[host] = (expires_at, tuple(addresses))
+    return addresses
 
 
 def signed_post(url, secret, subscription_id, event_id, body, *, resolve=None):

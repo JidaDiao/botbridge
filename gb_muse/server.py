@@ -104,6 +104,8 @@ class Bridge:
         self.status = status
         self.stop = threading.Event()
         self.changed = threading.Condition()
+        self._worker_cond = threading.Condition()
+        self._worker_dirty = set()
         self.script = SCRIPT.read_bytes()
         self.presence = None
         self.router = router
@@ -115,6 +117,22 @@ class Bridge:
     def notify(self):
         with self.changed:
             self.changed.notify_all()
+
+    def wake_worker(self, target=None):
+        with self._worker_cond:
+            if target is None:
+                self._worker_dirty.update(("legacy", "dot", "muse", "grok", "grok_cli"))
+            else:
+                self._worker_dirty.add(target)
+            self._worker_cond.notify_all()
+        self.notify()
+
+    def wait_worker(self, target, timeout):
+        with self._worker_cond:
+            if not self.stop.is_set() and target not in self._worker_dirty:
+                self._worker_cond.wait(timeout)
+            self._worker_dirty.discard(target)
+        return self.stop.is_set()
 
     def observe(self, subject):
         if not self.status or not subject["platform_id"]:
@@ -194,8 +212,12 @@ class Bridge:
             try:
                 if self.db.advance_idle_run():
                     self.notify()
-                run = self.db.next_wake()
-                if run:
+                for _ in range(8):
+                    if self.stop.is_set():
+                        break
+                    run = self.db.next_wake()
+                    if not run:
+                        break
                     self.dispatch(run)
                 if self.status and time.monotonic() - last_status >= 5:
                     last_status = time.monotonic()
@@ -206,7 +228,7 @@ class Bridge:
                         self.notify()
             except sqlite3.Error:
                 LOG.exception("wake_worker_storage_error")
-            self.stop.wait(0.5)
+            self.wait_worker("legacy", 0.5)
 
     def long_poll(self, operation, pending):
         end = time.monotonic() + POLL_SECONDS
@@ -298,6 +320,7 @@ class Bridge:
         return self.grok_cli.health()
 
     def route_worker(self, target):
+        MAX_DRAIN = 16
         warned = None
         warned_reply = None
         next_check = 0
@@ -305,7 +328,9 @@ class Bridge:
             now = time.monotonic()
             try:
                 if target == "dot":
-                    self.dot.dispatch()
+                    for _ in range(MAX_DRAIN):
+                        if self.stop.is_set() or not self.dot.dispatch():
+                            break
                     if now >= next_check:
                         dot_health = self.dot.health()
                         online = dot_health["subscribed"]
@@ -326,7 +351,9 @@ class Bridge:
                             warned_reply = reply_online
                         next_check = now + 5
                 elif target == "muse":
-                    self.muse.dispatch()
+                    for _ in range(MAX_DRAIN):
+                        if self.stop.is_set() or not self.muse.dispatch():
+                            break
                     if now >= next_check:
                         online = bool(self.muse.probe_status(force=True).get("connected"))
                         if online != warned:
@@ -337,9 +364,11 @@ class Bridge:
                             warned = online
                         next_check = now + 5
                 elif target == "grok_cli":
-                    self.grok_cli.dispatch()
+                    for _ in range(MAX_DRAIN):
+                        if self.stop.is_set() or not self.grok_cli.dispatch():
+                            break
                     if time.monotonic() >= next_check:
-                        online = bool(self.grok_cli.probe_status(force=True).get("connected"))
+                        online = bool(self.grok_cli.probe_if_due().get("connected"))
                         if online != warned:
                             if online:
                                 LOG.info("grok_cli_available")
@@ -348,7 +377,9 @@ class Bridge:
                             warned = online
                         next_check = time.monotonic() + self.grok_cli.next_probe_interval()
                 else:
-                    self.router.dispatch_grok()
+                    for _ in range(MAX_DRAIN):
+                        if self.stop.is_set() or not self.router.dispatch_grok():
+                            break
                     if now >= next_check:
                         self.router.maintenance()
                         if self.muse:
@@ -359,7 +390,7 @@ class Bridge:
                 LOG.exception("route_storage_error target=%s", target)
             except Exception:
                 LOG.exception("route_worker_error target=%s", target)
-            self.stop.wait(0.5)
+            self.wait_worker(target, 0.5)
 
     def handle(self, path, token, body):
         route = tuple(path.split("/")[2:])
@@ -408,17 +439,19 @@ class Bridge:
             if self.router:
                 if self.muse:
                     try:
-                        self.router.sync_grok_muse_replies(grok_id=body["request_id"])
+                        if self.router.sync_grok_muse_replies(grok_id=body["request_id"]):
+                            self.wake_worker("muse")
                     except sqlite3.Error:
                         LOG.exception("muse_reply_sync_storage_error")
                 try:
-                    self.router.sync_grok_dot_replies(grok_id=body["request_id"])
+                    if self.router.sync_grok_dot_replies(grok_id=body["request_id"]):
+                        self.wake_worker("dot")
                 except sqlite3.Error:
                     LOG.exception("dot_reply_sync_storage_error")
         else:
             result = self.db.acknowledge(body["request_id"], body["result_id"])
         LOG.info("%s request=%s duplicate=%s", action, body["request_id"], result.get("duplicate", False))
-        self.notify()
+        self.wake_worker("legacy")
         return result
 
 
@@ -716,6 +749,9 @@ def main():
                 grok_cli_enabled=grok_cli_enabled,
                 grok_cli_target=grok_cli_cfg.get("target") if grok_cli_enabled else None,
                 grok_cli_command=grok_cli_command,
+                stop=bridge.stop,
+                changed=bridge.changed,
+                wake=bridge.wake_worker,
             )
             deliver = (partial(signed_post, resolve=resolve_openai_callback)
                        if cfg.get("dot_callback_dns") == "cloudflare" else signed_post)
@@ -732,10 +768,26 @@ def main():
                 )
         with make_server(bridge, args.port, args.listen, args.proxy_peer) as server:
             bridge.presence = Presence(db.path)
-            def stop(signum, frame):
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_w, False)
+
+            def shutdown_monitor():
+                try:
+                    os.read(wake_r, 1)
+                except OSError:
+                    return
                 bridge.stop.set()
-                bridge.notify()
-                threading.Thread(target=server.shutdown, daemon=True).start()
+                bridge.wake_worker(None)
+                server.shutdown()
+
+            threading.Thread(target=shutdown_monitor, daemon=True).start()
+
+            def stop(signum, frame):
+                try:
+                    os.write(wake_w, b"x")
+                except OSError:
+                    pass
+
             for signum in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(signum, stop)
             workers = [threading.Thread(target=bridge.worker, daemon=True)]
@@ -754,8 +806,19 @@ def main():
                 server.serve_forever()
             finally:
                 bridge.stop.set()
+                bridge.wake_worker(None)
+                try:
+                    os.write(wake_w, b"x")
+                except OSError:
+                    pass
+                for fd in (wake_w, wake_r):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                shutdown_deadline = time.monotonic() + 20.0
                 for worker in workers:
-                    worker.join(timeout=22)
+                    worker.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
 
 
 if __name__ == "__main__":

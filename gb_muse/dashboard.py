@@ -205,8 +205,9 @@ def route_queues(path, now):
             dot_box = db.execute("""
                 SELECT count(*) AS queued, min(created) AS oldest
                 FROM dot_outbox
-                WHERE delivery_state='queued' AND deadline>?
-            """, (now,)).fetchone()
+                WHERE (delivery_state='queued' AND deadline>?)
+                   OR (delivery_state='sending' AND (deadline>? OR next_attempt>?))
+            """, (now, now, now)).fetchone()
             if dot_box and dot_box["queued"]:
                 existing = queues["dot"]
                 box_age = max(0, int(now - dot_box["oldest"]))
@@ -346,7 +347,9 @@ def muse_gadget_status(routes_path, now, *, muse_socket=None):
                 if total:
                     has_store_activity = True
                 row = db.execute("""SELECT count(*) AS queued, min(created) AS oldest
-                    FROM muse_outbox WHERE state='queued' AND deadline>?""", (now,)).fetchone()
+                    FROM muse_outbox
+                    WHERE (state='queued' AND deadline>?)
+                       OR (state='sending' AND (deadline>? OR next_attempt>?))""", (now, now, now)).fetchone()
                 queued = row["queued"]
                 if row["oldest"] is not None:
                     oldest_seconds = max(0, int(now - row["oldest"]))

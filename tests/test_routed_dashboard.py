@@ -454,6 +454,52 @@ class RoutedDashboardTests(unittest.TestCase):
         self.assertEqual(parsed["routing"]["queues"]["dot"]["queued"], 1)
         self.assertNotIn(self.body, json.dumps(parsed["routing"]))
 
+    def test_sending_lease_items_counted_in_muse_and_dot_outbox_queues(self):
+        router = Router(
+            self.routes, self.ledger, lambda: None,
+            binding=(self.chat, self.bot, self.owner), now=lambda: self.now, muse_enabled=True,
+        )
+        # 1. Queue and claim a Muse request so muse_outbox is in state='sending'.
+        m_req = "a" * 32
+        router.submit("grok", "muse", m_req, self.body)
+        m_job = router.claim_muse()
+        self.assertEqual(m_job["state"], "sending")
+
+        # 2. Queue and claim a Dot reply so dot_outbox is in delivery_state='sending'.
+        d_req = "b" * 32
+        with closing(router.connect()) as db, db:
+            router._queue_dot_outbox(
+                db, request_id=d_req, target="grok", state="answered",
+                reply=self.body, reply_kind="answer", now=self.now,
+            )
+        d_job = router.claim_dot_reply()
+        self.assertEqual(d_job["delivery_state"], "sending")
+
+        # Both sending items count while within deadline and when past deadline within sending lease.
+        with patch.object(dashboard.time, "time", return_value=self.now + 10):
+            snap = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None},
+                                      muse_socket=self.database.parent / "missing.sock")["routing"]
+        self.assertEqual(snap["queues"]["dot"]["queued"], 1)
+        self.assertEqual(snap["muse_gadget"]["queued"], 1)
+
+        with closing(router.connect()) as db, db:
+            db.execute("UPDATE muse_outbox SET deadline=?, next_attempt=? WHERE id=?",
+                       (self.now + 5, self.now + 40, m_job["id"]))
+            db.execute("UPDATE dot_outbox SET deadline=?, next_attempt=? WHERE id=?",
+                       (self.now + 5, self.now + 40, d_job["id"]))
+        with patch.object(dashboard.time, "time", return_value=self.now + 20):
+            snap_lease = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None},
+                                            muse_socket=self.database.parent / "missing.sock")["routing"]
+        self.assertEqual(snap_lease["queues"]["dot"]["queued"], 1)
+        self.assertEqual(snap_lease["muse_gadget"]["queued"], 1)
+
+        # Once both deadline and next_attempt expire, neither counts as queued.
+        with patch.object(dashboard.time, "time", return_value=self.now + 50):
+            snap_expired = dashboard.snapshot(database=self.database, metadata={"errors": {}, "service": None},
+                                              muse_socket=self.database.parent / "missing.sock")["routing"]
+        self.assertEqual(snap_expired["queues"]["dot"]["queued"], 0)
+        self.assertEqual(snap_expired["muse_gadget"]["queued"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -207,8 +207,8 @@ class RoutedIntegrationTests(unittest.TestCase):
         snapshots = {first: Event(), second: Event()}
         original_snapshot = self.router.snapshot
 
-        def observe(row):
-            result = original_snapshot(row)
+        def observe(row, **kwargs):
+            result = original_snapshot(row, **kwargs)
             if result["state"] == "delivered":
                 snapshots[result["request_id"]].set()
             return result
@@ -735,6 +735,85 @@ class RoutedIntegrationTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 serving.join(timeout=2)
+
+    def test_idle_router_claims_skip_write_lock_wake_worker_drains_backlog_and_await_result_wakes(self):
+        # 1. Idle claim_dot / claim_dot_reply / dispatch_grok do not open write connections.
+        with patch.object(self.router, "connect", side_effect=AssertionError("unexpected write connect")):
+            self.assertIsNone(self.router.claim_dot())
+            self.assertIsNone(self.router.claim_dot_reply())
+            self.assertFalse(self.router.dispatch_grok())
+
+        # 2. Wire stop/changed/wake on Router for event-driven _await_result & route_worker.
+        bridge = Bridge(self.configuration, self.ledger)
+        router = Router(
+            self.directory / "wake-routes.sqlite3", self.ledger, bridge.notify, now=self.now,
+            wait_slots=bridge.routed_waiters, stop=bridge.stop, changed=bridge.changed, wake=bridge.wake_worker,
+        )
+        dot = DotAdapter(router, self.directory / "wake-dot.sqlite3", self.mcp_key, deliver=self.deliver, now=self.now)
+        bridge.router = router
+        bridge.dot = dot
+        sub = dot.subscribe({
+            "name": self.event, "arguments": {},
+            "delivery": {"mode": "webhook", "url": self.callback,
+                         "secret": "whsec_" + base64.b64encode(b"s" * 32).decode()},
+            "ttlMs": 120_000,
+        })
+        self.assertIn("id", sub)
+
+        # _await_result wakes immediately on answer_dot() instead of sleeping out wait=8.
+        req1 = identifier()
+        router.submit("muse", "dot", req1, "即时唤醒测试")
+        job1 = router.claim_dot()
+        router.dot_delivery(req1, "accepted")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            waiter = pool.submit(router.result, "muse", req1, 8)
+            time.sleep(0.05)
+            started = time.monotonic()
+            router.answer_dot(req1, job1["reply_token"], "立即回执")
+            res1 = waiter.result(timeout=1.5)
+            elapsed = time.monotonic() - started
+        self.assertEqual((res1["state"], res1["reply"]), ("answered", "立即回执"))
+        self.assertLess(elapsed, 0.4)
+
+        # _await_result exits immediately when bridge.stop is set.
+        req2 = identifier()
+        router.submit("muse", "dot", req2, "停机立即退出")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiter2 = pool.submit(router.result, "muse", req2, 8)
+            time.sleep(0.05)
+            started = time.monotonic()
+            bridge.stop.set()
+            bridge.wake_worker(None)
+            res2 = waiter2.result(timeout=1.5)
+            stop_elapsed = time.monotonic() - started
+        self.assertEqual(res2["state"], "queued")
+        self.assertLess(stop_elapsed, 0.4)
+
+        # 3. route_worker("dot") wakes immediately via wake_worker and drains 5 items in one batch.
+        bridge.stop.clear()
+        self.sent.clear()
+        delivered_all = Event()
+
+        def count_deliver(url, secret, sub_id, event_id, body):
+            status, resp = self.deliver(url, secret, sub_id, event_id, body)
+            if body.get("type") != "verification" and len(self.sent) >= 5:
+                delivered_all.set()
+            return status, resp
+
+        dot.deliver = count_deliver
+        worker = Thread(target=bridge.route_worker, args=("dot",), daemon=True)
+        worker.start()
+        try:
+            time.sleep(0.05)  # let route_worker enter wait_worker("dot", 0.5)
+            started = time.monotonic()
+            for idx in range(5):
+                router.submit("muse", "dot", identifier(), f"批量排空 {idx}")
+            self.assertTrue(delivered_all.wait(1.0))
+            self.assertLess(time.monotonic() - started, 0.45)
+        finally:
+            bridge.stop.set()
+            bridge.wake_worker(None)
+            worker.join(timeout=2)
 
 
 if __name__ == "__main__":

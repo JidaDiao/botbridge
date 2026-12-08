@@ -157,6 +157,7 @@ class DotAdapter:
         self.now = now
         self.dispatch_lock = threading.Lock()
         with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "dot_subscription" in tables:
@@ -183,7 +184,8 @@ class DotAdapter:
             db.execute(SUBSCRIPTION_INTENT_TABLE)
 
     def connect(self):
-        db = sqlite3.connect(self.database)
+        db = sqlite3.connect(self.database, timeout=5)
+        db.execute("PRAGMA busy_timeout=5000")
         db.row_factory = sqlite3.Row
         return db
 
@@ -256,6 +258,7 @@ class DotAdapter:
         seconds = min(ttl, SUBSCRIPTION_SECONDS * 1000) / 1000 if ttl else SUBSCRIPTION_SECONDS
         revision = secrets.token_hex(16)
         with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             active = self.stored_subscription(db, event)
             if self.active(active) and active["id"] != subscription_id:
@@ -272,6 +275,7 @@ class DotAdapter:
             self.verify_callback(url, secret, subscription_id)
             expires = self.now() + seconds
             with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
                 # The verified callback can be installed only while its intent
                 # is current. Unsubscribe can revoke it during network I/O.
                 consumed = db.execute(
@@ -324,10 +328,11 @@ class DotAdapter:
         # One process worker delivers claimed jobs sequentially. A parallel
         # maintenance call shouldn't claim overlapping jobs in the same adapter.
         if not self.dispatch_lock.acquire(blocking=False):
-            return
+            return False
         try:
-            self.dispatch_one()
-            self.dispatch_one_reply()
+            sent_req = self.dispatch_one()
+            sent_reply = self.dispatch_one_reply()
+            return bool(sent_req or sent_reply)
         finally:
             self.dispatch_lock.release()
 
@@ -362,15 +367,15 @@ class DotAdapter:
 
     def dispatch_one(self):
         if not self.active(self.subscription(EVENT)):
-            return
+            return False
         job = self.router.claim_dot()
         if job is None:
-            return
+            return False
         event_id = job["request_id"]
         subscription = self.subscription(EVENT)
         if not self.active(subscription):
             self.router.dot_delivery(event_id, "offline")
-            return
+            return True
         data = {name: job[name] for name in ("request_id", "source", "text", "reply_to", "reply_token")}
         if job.get("previous") is not None:
             data["previous"] = job["previous"]
@@ -378,18 +383,19 @@ class DotAdapter:
         outcome = self._deliver_event(EVENT, event_id, created, data, subscription=subscription)
         self.router.dot_delivery(event_id, outcome)
         LOG.info("dot_event_%s", outcome)
+        return True
 
     def dispatch_one_reply(self):
         if not self.active(self.subscription(REPLY_EVENT)):
-            return
+            return False
         job = self.router.claim_dot_reply()
         if job is None:
-            return
+            return False
         request_id = job["request_id"]
         subscription = self.subscription(REPLY_EVENT)
         if not self.active(subscription):
             self.router.dot_reply_delivery(request_id, "offline")
-            return
+            return True
         data = {
             "request_id": request_id,
             "target": job["target"],
@@ -404,6 +410,7 @@ class DotAdapter:
         outcome = self._deliver_event(REPLY_EVENT, "ans_" + request_id, created, data, subscription=subscription)
         self.router.dot_reply_delivery(request_id, outcome)
         LOG.info("dot_reply_event_%s", outcome)
+        return True
 
     def call_tool(self, params):
         name = params.get("name")

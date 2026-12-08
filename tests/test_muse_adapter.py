@@ -15,7 +15,7 @@ from unittest.mock import patch
 from gb_muse.dot_adapter import DotAdapter
 from gb_muse.ledger import Ledger, Rejected
 from gb_muse.muse_adapter import (
-    MAX_REQUEST_LINE, MuseAdapter, _bound_message, format_message, probe_socket, send_via_socket,
+    MAX_REQUEST_LINE, MuseAdapter, _bound_job_message, _bound_message, format_message, probe_socket, send_via_socket,
 )
 from gb_muse.router import Router
 from gb_muse.server import Bridge, load as load_server_config, make_server
@@ -143,6 +143,126 @@ class MuseAdapterSocketTests(unittest.TestCase):
         raw = (json.dumps(bounded, ensure_ascii=False) + "\n").encode("utf-8")
         self.assertLessEqual(len(raw), MAX_REQUEST_LINE)
         self.assertIn("正文过长已截断", bounded["message"])
+
+    def test_bound_job_message_truncates_body_only_preserving_header_and_suffix(self):
+        req_id = "c" * 32
+        parent_id = "d" * 32
+        oversized_body = '"' * (40 * 1024)
+
+        req_job = {
+            "kind": "request",
+            "source": "grok",
+            "request_id": req_id,
+            "reply_to": parent_id,
+            "text": oversized_body,
+        }
+        bounded_req = _bound_job_message(self.session_id, req_job)
+        req_raw = (json.dumps({"session_id": self.session_id, "message": bounded_req}, ensure_ascii=False) + "\n").encode("utf-8")
+        self.assertLessEqual(len(req_raw), MAX_REQUEST_LINE)
+        self.assertTrue(bounded_req.startswith(f"[来源：Grok Bot] [新委托] [request_id：{req_id}]\n[关联原请求：{parent_id}]\n"))
+        self.assertIn("正文过长已截断", bounded_req)
+        self.assertTrue(bounded_req.endswith(
+            f"\n\n[回传说明：完成后请通过 Botbridge 客户端回复，携带 --to grok --reply-to {req_id}]"
+        ))
+
+        question_job = {
+            "kind": "reply",
+            "source": "dot",
+            "request_id": req_id,
+            "reply_kind": "question",
+            "text": oversized_body,
+        }
+        bounded_question = _bound_job_message(self.session_id, question_job)
+        q_raw = (json.dumps({"session_id": self.session_id, "message": bounded_question}, ensure_ascii=False) + "\n").encode("utf-8")
+        self.assertLessEqual(len(q_raw), MAX_REQUEST_LINE)
+        self.assertTrue(bounded_question.startswith(f"[来源：Dot] [反问] [request_id：{req_id}]\n"))
+        self.assertIn("正文过长已截断", bounded_question)
+        self.assertTrue(bounded_question.endswith(
+            f"\n\n[补充说明：如需继续补充或追问，可携带 --to dot --reply-to {req_id}]"
+        ))
+
+        # Extreme fallback when header+suffix alone exceed MAX_REQUEST_LINE.
+        huge_req_job = {
+            "kind": "request",
+            "source": "grok",
+            "request_id": "x" * (MAX_REQUEST_LINE + 100),
+            "text": "body",
+        }
+        fallback = _bound_job_message(self.session_id, huge_req_job)
+        fallback_raw = (json.dumps({"session_id": self.session_id, "message": fallback}, ensure_ascii=False) + "\n").encode("utf-8")
+        self.assertLessEqual(len(fallback_raw), MAX_REQUEST_LINE)
+        self.assertIn("正文过长已截断", fallback)
+
+    def test_non_blocking_probe_releases_lock_and_preserves_live_send(self):
+        clock = [100.0]
+        probe_started = threading.Event()
+        release_probe = threading.Event()
+        probe_calls = []
+        next_probe_result = [{"connected": True, "muse_name": "测试Muse", "error": None}]
+
+        def blocking_probe(_socket_path):
+            idx = len(probe_calls)
+            probe_calls.append(idx)
+            if idx >= 1:
+                probe_started.set()
+                assert release_probe.wait(timeout=2)
+            return dict(next_probe_result[0])
+
+        adapter = MuseAdapter(router=None, session_id=self.session_id, probe=blocking_probe, now=lambda: clock[0])
+
+        # Cold probe without cache: concurrent probe_status() returns probe_pending immediately.
+        probe_calls.clear()
+        cold_probe_started = threading.Event()
+        cold_release = threading.Event()
+
+        def cold_blocking_probe(_socket_path):
+            probe_calls.append(len(probe_calls))
+            cold_probe_started.set()
+            assert cold_release.wait(timeout=2)
+            return {"connected": True, "muse_name": "测试Muse", "error": None}
+
+        cold_adapter = MuseAdapter(router=None, session_id=self.session_id, probe=cold_blocking_probe, now=lambda: clock[0])
+        cold_holder = []
+        cold_thread = threading.Thread(target=lambda: cold_holder.append(cold_adapter.probe_status()))
+        cold_thread.start()
+        self.assertTrue(cold_probe_started.wait(timeout=2))
+        self.assertEqual(
+            cold_adapter.probe_status(),
+            {"connected": False, "muse_name": None, "error": "probe_pending"},
+        )
+        cold_release.set()
+        cold_thread.join(timeout=2)
+        self.assertEqual(cold_holder, [{"connected": True, "muse_name": "测试Muse", "error": None}])
+
+        # Seed online cache, then launch a slow failing probe and touch live send mid-flight.
+        probe_calls.clear()
+        self.assertEqual(adapter.probe_status(), {"connected": True, "muse_name": "测试Muse", "error": None})
+        clock[0] += 10.0
+        next_probe_result[0] = {"connected": False, "muse_name": None, "error": "timed_out"}
+
+        holder = []
+        probe_thread = threading.Thread(target=lambda: holder.append(adapter.probe_status(force=True)))
+        probe_thread.start()
+        self.assertTrue(probe_started.wait(timeout=2))
+
+        # Concurrent probe_status returns stale cache immediately without waiting or spawning a 2nd probe.
+        self.assertEqual(
+            adapter.probe_status(force=True),
+            {"connected": True, "muse_name": "测试Muse", "error": None},
+        )
+        self.assertEqual(len(probe_calls), 2)
+
+        # Live send succeeds while slow probe is in flight; stale probe failure must not overwrite it.
+        clock[0] += 1.0
+        adapter._touch_live_probe()
+        release_probe.set()
+        probe_thread.join(timeout=2)
+
+        self.assertEqual(holder, [{"connected": True, "muse_name": "测试Muse", "error": None}])
+        self.assertEqual(
+            adapter.probe_status(),
+            {"connected": True, "muse_name": "测试Muse", "error": None},
+        )
 
 
 class SixWayMuseGadgetIntegrationTests(unittest.TestCase):
@@ -644,6 +764,66 @@ class SixWayMuseGadgetIntegrationTests(unittest.TestCase):
         self.assertEqual((outcome, reason), ("failed", "delivery_expired"))
         status, exp_state = self.http("GET", f"/v2/requests/{req_exp}", role="grok")
         self.assertEqual((status, exp_state["state"]), (200, "expired"))
+
+    def test_offline_cooldown_skips_queued_backlog_until_expiry_or_probe_recovery(self):
+        req1 = identifier()
+        req2 = identifier()
+        self.http("POST", "/v2/requests", {"request_id": req1, "to": "muse", "text": "积压一"}, role="grok")
+        self.http("POST", "/v2/requests", {"request_id": req2, "to": "muse", "text": "积压二"}, role="grok")
+        self.muse_connected = False
+        self.muse_outcomes = [
+            ("offline", None, "not_connected"),
+            ("offline", None, "not_connected"),
+        ]
+
+        # 1st offline -> 2s cooldown; immediate 2nd dispatch() for queued backlog skips deliver.
+        self.assertTrue(self.muse.dispatch())
+        self.assertEqual(len(self.muse_sent), 1)
+        self.timestamp += 1
+        self.assertFalse(self.muse.dispatch())
+        self.assertEqual(len(self.muse_sent), 1)
+
+        # After 2s cooldown expires, dispatch resumes and hits 2nd offline -> 4s cooldown.
+        self.timestamp += 1
+        self.assertTrue(self.muse.dispatch())
+        self.assertEqual(len(self.muse_sent), 2)
+        self.timestamp += 1
+        self.assertFalse(self.muse.dispatch())
+        self.assertEqual(len(self.muse_sent), 2)
+
+        # Once probe_status() observes connected=True, adapter cooldown clears immediately so req2
+        # (whose router next_attempt is still t0) delivers without waiting; req1 resumes at t0+6.
+        self.muse_connected = True
+        self.assertEqual(
+            self.muse.probe_status(force=True),
+            {"connected": True, "muse_name": "测试Muse", "error": None},
+        )
+        self.assertTrue(self.muse.dispatch())
+        self.assertEqual(len(self.muse_sent), 3)
+        self.timestamp += 3
+        self.assertTrue(self.muse.dispatch())
+        self.assertEqual(len(self.muse_sent), 4)
+        for req_id in (req1, req2):
+            status, state = self.http("GET", f"/v2/requests/{req_id}", role="grok")
+            self.assertEqual((status, state["state"]), (200, "delivered"))
+
+        # dispatch() uses _bound_job_message so a 32 KiB escaped body keeps header & reply instructions.
+        grok_big_req = identifier()
+        status, _ = self.http(
+            "POST",
+            "/v2/requests",
+            {"request_id": grok_big_req, "to": "muse", "text": '"' * (32 * 1024)},
+            role="grok",
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(self.muse.dispatch())
+        sent_session, sent_message = self.muse_sent[-1]
+        self.assertEqual(sent_session, self.session_id)
+        sent_raw = (json.dumps({"session_id": sent_session, "message": sent_message}, ensure_ascii=False) + "\n").encode("utf-8")
+        self.assertLessEqual(len(sent_raw), MAX_REQUEST_LINE)
+        self.assertIn(f"[来源：Grok Bot] [新委托] [request_id：{grok_big_req}]", sent_message)
+        self.assertIn("正文过长已截断", sent_message)
+        self.assertIn(f"--to grok --reply-to {grok_big_req}", sent_message)
 
     def test_wake_instructions_adapt_to_legacy_four_way_and_six_way_modes(self):
         # 1. Six-way mode (muse_gadget enabled): source-agnostic and advertises both --to dot and --to muse.
