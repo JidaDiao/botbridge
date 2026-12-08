@@ -32,6 +32,7 @@ ROUTED_POLL_SECONDS = 8
 FILE_CHUNK_SIZE = 512 * 1024
 FILE_STREAM_BLOCK = 64 * 1024
 FILE_ID_RE = re.compile(r"[0-9a-f]{32}")
+TARGET_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
 MAX_ATTACHMENTS = 8
 MESSAGES = {
     "idle_no_reply": "桥接讨论连续十分钟没有新的收发活动，本次等待已结束。请另发请求询问原任务的进展或结果。",
@@ -49,7 +50,7 @@ LOCAL_ERROR_MESSAGES = {
     "base_must_be_an_origin": "桥接地址 base 只能填写源地址（例如 https://bridge.example.org），不能包含路径或查询参数。",
     "invalid_config": "配置文件必须是合法的 JSON 对象。",
     "invalid_chat": "Muse 配置缺少有效的 chat 字段。",
-    "invalid_routed_destination": "当前角色不支持发往该目标（Muse 支持 dot/grok，Grok Bot 支持 dot/muse）。",
+    "invalid_routed_destination": "当前角色不支持发往该目标（目标名需为小写标识且不能发给自己）。",
     "routed_operation_required": "该参数或命令仅适用于统一路由（/v2）操作。",
     "operation_not_found_in_journal": "本地操作日志中未找到该操作编号，请核对配置文件与操作编号。",
     "file_not_found_local": "本地文件不存在或不是普通文件。",
@@ -557,7 +558,7 @@ def perform_routed(role, command, args, cfg, journal, base):
     target = json.dumps([role, base, peer], ensure_ascii=False)
     if command == "ask":
         destination = args.to
-        if destination not in ({"grok", "dot"} if role == "muse" else {"dot", "muse"}):
+        if not isinstance(destination, str) or not TARGET_ID_RE.fullmatch(destination) or destination == role:
             raise ValueError("invalid_routed_destination")
         try:
             attachments = _resolve_ask_attachments(base, token, headers, args)
@@ -638,7 +639,7 @@ def perform_routed(role, command, args, cfg, journal, base):
         rejected = exc.bridge_response and 400 <= exc.status < 500 and exc.status != 408
         code = exc.code if exc.bridge_response or exc.status is None else f"http_{exc.status}"
         if rejected and code == "route_not_allowed":
-            message = "目标路由未启用（例如服务端未开启 Muse Gadget 模式时不支持主动发往 muse）。"
+            message = "目标路由未启用或未配置（例如未开启 Muse Gadget 时不可发往 muse，也不可主动向外部 Agent 发起新委托）。"
         elif rejected and code == "unauthorized":
             message = "桥接器拒绝了当前令牌，请核对对应角色的独立配置文件与令牌。"
         elif rejected and code == "reply_target_mismatch":
@@ -789,7 +790,7 @@ def main():
     ask = sub.add_parser("ask")
     ask.add_argument("--text")
     ask.add_argument("--reply-to")
-    ask.add_argument("--to", choices=("dot", "grok", "muse"))
+    ask.add_argument("--to")
     ask.add_argument("--file", action="append", default=[], help="local file path to upload and attach (max 8)")
     ask.add_argument("--file-id", action="append", default=[], help="existing bridge file_id to attach (max 8)")
     ask.add_argument("--timeout", type=positive_seconds, help="local wait limit for a routed request in seconds")
@@ -831,10 +832,14 @@ def main():
                "grok": {"ask", "wait", "answer", "retry", "recover", "pending", "file"}}
     if args.command not in allowed[args.role]:
         parser.error("invalid command for this role")
-    if args.role == "grok" and args.command == "ask" and args.to not in ("dot", "muse"):
-        parser.error("grok ask requires --to dot or --to muse")
-    if args.role == "muse" and args.command == "ask" and args.to == "muse":
-        parser.error("muse ask cannot target muse")
+    if args.role == "grok" and args.command == "ask" and (
+        not isinstance(args.to, str) or not TARGET_ID_RE.fullmatch(args.to) or args.to == "grok"
+    ):
+        parser.error("grok ask requires a valid --to target (not grok)")
+    if args.role == "muse" and args.command == "ask" and args.to is not None and (
+        not TARGET_ID_RE.fullmatch(args.to) or args.to == "muse"
+    ):
+        parser.error("muse ask requires a valid --to target (not muse)")
     try:
         cfg = config(args.config)
         journal = Journal(args.config.with_suffix(".sqlite3"))

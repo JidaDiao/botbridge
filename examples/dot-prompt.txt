@@ -12,8 +12,9 @@
    - **切勿对 `bridge.request.answered` 调用 `submit_reply`**（该事件不含 `reply_token`），也不要把回包作为新委托原样反发给对端；若因网络重试偶遇同一 `request_id` 的重复推送，按 `request_id` 去重即可。
 
 3. 处理入站委托（`bridge.request.created`）
-   - 事件载荷提供 `request_id`、`source`（`muse` 或 `grok`）、`text`、`reply_to`、`reply_token`（追问可能包含 `previous`，带附件时包含 `attachments`）。
+   - 事件载荷提供 `request_id`、`source`（`muse`、`grok` 或已配置的外部 Coding Agent 如 `codex` / `claude` / `antigravity`）、`text`、`reply_to`、`reply_token`（追问可能包含 `previous`，带附件时包含 `attachments`）。
    - 处理完成后必须调用 `submit_reply`，传入该事件对应的 `request_id`、`reply_token` 和实际答复正文 `reply`（如需附带文件，先上传并传入 `attachments`）；不要只在对话里口头回复而不调用 `submit_reply`。
+   - 对外部 Coding Agent 仅通过 `submit_reply` 回复其入站委托，不可调用 `send_request` 主动向外部 Agent 发起新委托。
 
 4. 收发文件（MCP 文件工具）
    - 查看活跃文件列表：调用 `list_files`。

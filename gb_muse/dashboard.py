@@ -159,23 +159,24 @@ def annotate_dot_history(path, legacy, history):
             legacy_binding = legacy.execute("SELECT chat, bot FROM binding WHERE singleton=1").fetchone()
             if legacy_binding is None or list(legacy_binding) != binding[:2]:
                 return
-            matched = set()
+            matched = {}
             request_ids = list(submitted)
             # A large history page may exceed SQLite's variable limit.
             for start in range(0, len(request_ids), 500):
                 batch = request_ids[start:start + 500]
                 placeholders = ",".join("?" for _ in batch)
                 matches = routed.execute(f"""
-                    SELECT grok_id FROM route_requests
-                    WHERE source='dot' AND target='grok'
+                    SELECT grok_id, source FROM route_requests
+                    WHERE source!='muse' AND target='grok'
                         AND state IN ('handoff','forwarded','answered','expired','delivery_failed')
                         AND grok_id IN ({placeholders})
                 """, batch)
-                matched.update(row["grok_id"] for row in matches)
+                for row in matches:
+                    matched[row["grok_id"]] = row["source"]
     except (OSError, sqlite3.Error):
         return
-    for request_id in matched:
-        submitted[request_id]["source"] = "dot"
+    for request_id, source in matched.items():
+        submitted[request_id]["source"] = source
 
 
 def route_queues(path, now):

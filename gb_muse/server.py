@@ -18,7 +18,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from .client import APIError, MAX_BODY, config, endpoint, post
 from .files import (
@@ -31,7 +31,7 @@ from .files import (
 )
 from .ledger import Ledger, Rejected
 from .presence import Presence
-from .router import Router
+from .router import BUILTIN_AGENTS, MAX_PEERS, PEER_ID_RE, PEER_LABEL_CONTROL, RESERVED_PEER_IDS, Router
 
 
 LOG = logging.getLogger("gb_muse")
@@ -152,9 +152,57 @@ def validate(body, required, optional):
         raise Rejected("invalid_receipt", 400)
 
 
+def active_peers_from_config(cfg):
+    raw_peers = cfg.get("peers")
+    if not raw_peers:
+        return {}
+    active = {}
+    for peer_id in sorted(raw_peers):
+        entry = raw_peers[peer_id]
+        if entry.get("enabled", True) is not True:
+            continue
+        raw_label = entry.get("label")
+        label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else peer_id
+        active[peer_id] = {"token_sha256": entry["token_sha256"], "label": label}
+    return active
+
+
+def _parse_requests_query(path):
+    raw_query = urlsplit(path).query
+    if not raw_query:
+        return {"state": "all", "to": None, "limit": 20}
+    try:
+        pairs = parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        raise Rejected("invalid_query", 400) from None
+    seen = set()
+    params = {}
+    for key, value in pairs:
+        if key not in ("state", "to", "limit") or key in seen:
+            raise Rejected("invalid_query", 400)
+        seen.add(key)
+        params[key] = value
+    state = params.get("state", "all")
+    if state not in ("all", "pending", "answered", "failed"):
+        raise Rejected("invalid_query", 400)
+    to = params.get("to")
+    if to is not None and to not in BUILTIN_AGENTS:
+        raise Rejected("invalid_query", 400)
+    raw_limit = params.get("limit")
+    if raw_limit is None:
+        limit = 20
+    else:
+        if not raw_limit.isascii() or not raw_limit.isdecimal() or len(raw_limit) > 3:
+            raise Rejected("invalid_query", 400)
+        limit = int(raw_limit)
+        if not 1 <= limit <= 50:
+            raise Rejected("invalid_query", 400)
+    return {"state": state, "to": to, "limit": limit}
+
+
 class Bridge:
     def __init__(self, cfg, ledger, status=None, *, router=None, dot=None, muse=None,
-                 grok_cli=None, file_store=None):
+                 grok_cli=None, file_store=None, peers=None):
         self.cfg = cfg
         self.db = ledger
         self.status = status
@@ -169,6 +217,9 @@ class Bridge:
         self.muse = muse
         self.grok_cli = grok_cli
         self.file_store = file_store
+        self.peers = dict(peers) if peers else {}
+        self._peer_seen_lock = threading.Lock()
+        self._peer_last_seen = {}
         self.routed_waiters = threading.BoundedSemaphore(12)
 
     def notify(self):
@@ -206,9 +257,10 @@ class Bridge:
             return WAKE_INSTRUCTIONS
         # Any routed Helper run can subsequently pull requests from both Muse and Dot,
         # so always use source-agnostic wording and advertise enabled outbound targets.
+        source_hint = "source（muse、dot 或已配置的外部 Agent）" if self.peers else "source（muse 或 dot）"
         base = WAKE_INSTRUCTIONS.replace(
             "来自已绑定的 Muse 聊天。",
-            "这是 Botbridge 转来的委托，以取件消息中的 source（muse 或 dot）为准。",
+            f"这是 Botbridge 转来的委托，以取件消息中的 {source_hint} 为准。",
             1,
         )
         targets = sorted(self.router.allowed_targets("grok"))
@@ -363,13 +415,100 @@ class Bridge:
         if chat != self.cfg["chat"]:
             raise Rejected("wrong_chat", 403)
 
+    def touch_peer(self, peer_id):
+        with self._peer_seen_lock:
+            self._peer_last_seen[peer_id] = time.time()
+
+    def peers_health(self):
+        with self._peer_seen_lock:
+            seen = dict(self._peer_last_seen)
+        return {
+            peer_id: {"label": meta["label"], "last_seen": seen.get(peer_id)}
+            for peer_id, meta in self.peers.items()
+        }
+
+    def agents_status(self, source):
+        queues = self.router.health()
+        allowed = self.router.allowed_targets(source)
+        muse_h = self.muse_health()
+        grok_h = self.grok_cli_health()
+        dot_h = self.dot.health()
+        files_h = self.files_health()
+
+        muse_enabled = bool(muse_h.get("enabled"))
+        muse_info = {
+            "id": "muse",
+            "label": self.router.agent_label("muse"),
+            "type": "builtin",
+            "reachable": "muse" in allowed,
+            "mode": "muse_gadget" if muse_enabled else "sync_poll",
+            "connected": bool(muse_h.get("connected")) if muse_enabled else None,
+            "muse_name": muse_h.get("muse_name") if muse_enabled else None,
+            "queued": queues.get("muse", {}).get("queued", 0),
+        }
+
+        grok_cli_enabled = bool(grok_h.get("enabled"))
+        grok_info = {
+            "id": "grok",
+            "label": self.router.agent_label("grok"),
+            "type": "builtin",
+            "reachable": "grok" in allowed,
+            "mode": "grok_cli" if grok_cli_enabled else "webhook_helper",
+            "connected": bool(grok_h.get("connected")) if grok_cli_enabled else None,
+            "bot_name": grok_h.get("bot_name") if grok_cli_enabled else None,
+            "queued": queues.get("grok", {}).get("queued", 0),
+        }
+
+        reply_sub = bool(dot_h.get("events", {}).get("bridge.request.answered", {}).get("subscribed"))
+        dot_info = {
+            "id": "dot",
+            "label": self.router.agent_label("dot"),
+            "type": "builtin",
+            "reachable": "dot" in allowed,
+            "mode": "mcp_events",
+            "subscribed": bool(dot_h.get("subscribed")),
+            "reply_subscribed": reply_sub,
+            "queued": queues.get("dot", {}).get("queued", 0),
+        }
+
+        if files_h.get("enabled"):
+            files_info = {
+                "enabled": True,
+                "max_file_bytes": files_h.get("max_file_bytes"),
+                "max_total_bytes": files_h.get("max_total_bytes"),
+                "ttl_seconds": files_h.get("ttl_seconds"),
+                "chunk_size": files_h.get("chunk_size"),
+            }
+        else:
+            files_info = {"enabled": False}
+
+        return {
+            "self": {
+                "id": source,
+                "label": self.router.agent_label(source),
+                "type": "builtin" if source in BUILTIN_AGENTS else "peer",
+            },
+            "agents": [muse_info, grok_info, dot_info],
+            "files": files_info,
+        }
+
     def routed_identity(self, token, chat):
         if chat is not None:
             self.auth_muse(token, chat)
             return "muse"
+        if not isinstance(token, str) or not token or not token.isascii():
+            raise Rejected("unauthorized", 401)
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
         expected = self.cfg.get("grok_send_token_sha256")
-        if expected and secrets.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), expected):
+        if expected and secrets.compare_digest(digest, expected):
             return "grok"
+        matched = None
+        for peer_id, meta in self.peers.items():
+            if secrets.compare_digest(digest, meta["token_sha256"]):
+                matched = peer_id
+        if matched is not None:
+            self.touch_peer(matched)
+            return matched
         raise Rejected("unauthorized", 401)
 
     def routed_request(self, source, payload):
@@ -642,13 +781,28 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 except sqlite3.Error:
                     LOG.exception("bridge_storage_error")
                     self.respond(503, {"error": "storage_unavailable"})
-            elif bridge.router and (self.path.startswith("/v2/requests/") or self.path == "/v2/health"):
+            elif bridge.router and (
+                self.path == "/v2/agents"
+                or self.path == "/v2/requests"
+                or self.path.startswith("/v2/requests?")
+                or self.path.startswith("/v2/requests/")
+                or self.path == "/v2/health"
+            ):
                 try:
                     source = self.routed_identity()
                     if self.path == "/v2/health":
                         value = {"state": "ready", "queues": bridge.router.health(),
                                  "dot": bridge.dot.health(), "muse_gadget": bridge.muse_health(),
                                  "grok_cli": bridge.grok_cli_health(), "files": bridge.files_health()}
+                        if bridge.peers and source in BUILTIN_AGENTS:
+                            value["peers"] = bridge.peers_health()
+                    elif self.path == "/v2/agents":
+                        value = bridge.agents_status(source)
+                    elif self.path == "/v2/requests" or self.path.startswith("/v2/requests?"):
+                        query = _parse_requests_query(self.path)
+                        value = bridge.router.list_requests(
+                            source, state=query["state"], to=query["to"], limit=query["limit"]
+                        )
                     else:
                         match = ROUTED_RESULT.fullmatch(self.path)
                         if not match:
@@ -995,6 +1149,40 @@ def load(path):
         chunk_size = files_cfg.get("chunk_size", DEFAULT_CHUNK_SIZE)
         if type(chunk_size) is not int or not 64 * 1024 <= chunk_size <= 4 * 1024 * 1024:
             raise ValueError("invalid_files_chunk_size")
+    peers_cfg = cfg.get("peers")
+    if peers_cfg is not None:
+        if not isinstance(peers_cfg, dict):
+            raise ValueError("invalid_peers")
+        if len(peers_cfg) > MAX_PEERS:
+            raise ValueError("too_many_peers")
+        if peers_cfg and "dot_mcp_key" not in cfg:
+            raise ValueError("peers_requires_routing")
+        seen_digests = set()
+        if "dot_mcp_key" in cfg:
+            seen_digests = {
+                digest or hashlib.sha256(token.encode("ascii")).hexdigest(),
+                cfg["grok_send_token_sha256"],
+                hashlib.sha256(cfg["dot_mcp_key"].encode("ascii")).hexdigest(),
+            }
+        for peer_id, entry in peers_cfg.items():
+            if not isinstance(peer_id, str) or PEER_ID_RE.fullmatch(peer_id) is None or peer_id in RESERVED_PEER_IDS:
+                raise ValueError("invalid_peer_name")
+            if not isinstance(entry, dict) or not entry.keys() <= {"token_sha256", "label", "enabled"}:
+                raise ValueError("invalid_peer_config")
+            enabled = entry.get("enabled", True)
+            if type(enabled) is not bool:
+                raise ValueError("invalid_peer_enabled")
+            peer_digest = entry.get("token_sha256")
+            if not isinstance(peer_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", peer_digest):
+                raise ValueError("invalid_peer_token_sha256")
+            label = entry.get("label")
+            if label is not None:
+                if (not isinstance(label, str) or PEER_LABEL_CONTROL.search(label) is not None
+                        or not 1 <= len(label.strip()) <= 40):
+                    raise ValueError("invalid_peer_label")
+            if peer_digest in seen_digests:
+                raise ValueError("bridge_credentials_must_be_distinct")
+            seen_digests.add(peer_digest)
     return cfg
 
 
@@ -1042,6 +1230,7 @@ def main():
                 raw_command = grok_cli_cfg.get("command")
                 grok_cli_command = raw_command if isinstance(raw_command, str) else DEFAULT_COMMAND
             binding = (cfg["chat"], cfg["bot"], hashlib.sha256(dot_key.encode("ascii")).hexdigest())
+            active_peers = active_peers_from_config(cfg)
             files_cfg = cfg.get("files") or {}
             files_enabled = files_cfg.get("enabled", True) is True
             file_store = None
@@ -1055,7 +1244,9 @@ def main():
                     max_total_bytes=files_cfg.get("max_total_bytes", DEFAULT_MAX_TOTAL_BYTES),
                     ttl_seconds=files_cfg.get("ttl_seconds", DEFAULT_TTL_SECONDS),
                     chunk_size=files_cfg.get("chunk_size", DEFAULT_CHUNK_SIZE),
+                    extra_agents=tuple(active_peers),
                 )
+            bridge.peers = active_peers
             bridge.file_store = file_store
             bridge.router = Router(
                 str(args.database) + ".routes", db, bridge.notify, binding=binding,
@@ -1067,6 +1258,7 @@ def main():
                 grok_cli_target=grok_cli_cfg.get("target") if grok_cli_enabled else None,
                 grok_cli_command=grok_cli_command,
                 file_store=file_store,
+                peers={pid: {"label": info["label"]} for pid, info in active_peers.items()},
                 stop=bridge.stop,
                 changed=bridge.changed,
                 wake=bridge.wake_worker,

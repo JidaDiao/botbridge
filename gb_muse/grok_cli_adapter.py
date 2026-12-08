@@ -30,6 +30,7 @@ PROBE_RECOVERY_INTERVAL_SECONDS = 30.0
 PROBE_FAILURE_THRESHOLD = 2
 THREAD_RECONCILE_LIMIT = 120
 SOURCE_LABELS = {"muse": "Muse", "dot": "Dot"}
+CANONICAL_HEADER_RE = re.compile(r"^\[来源：([^\r\n\]]+)\] (\[[^\r\n\]]+\] \[request_id：[0-9a-f]{32}\])$")
 REPLY_LABELS = {
     "answer": "答复",
     "question": "反问",
@@ -220,10 +221,11 @@ def _cli_env():
     return env
 
 
-def header_line(job):
+def header_line(job, *, source_labels=None):
     """Build the canonical first-line header used for both delivery and thread reconciliation."""
+    labels = {**source_labels, **SOURCE_LABELS} if source_labels else SOURCE_LABELS
     source = job["source"]
-    source_label = SOURCE_LABELS.get(source, source)
+    source_label = labels.get(source, source)
     request_id = job["request_id"]
     kind = job["kind"]
     if kind == "request":
@@ -262,9 +264,9 @@ def _format_attachments(attachments):
     return "\n".join(lines)
 
 
-def _message_parts(job):
+def _message_parts(job, *, source_labels=None):
     """Split an outbound Grok Bot message into (prefix, body, suffix) so truncation only trims body."""
-    header = header_line(job)
+    header = header_line(job, source_labels=source_labels)
     source = job["source"]
     request_id = job["request_id"]
     kind = job["kind"]
@@ -296,9 +298,9 @@ def _message_parts(job):
     return f"{header}\n", job["text"], ""
 
 
-def format_message(job):
+def format_message(job, *, source_labels=None):
     """Format an outbound Grok Bot main-thread message with explicit origin and request ID."""
-    prefix, body, suffix = _message_parts(job)
+    prefix, body, suffix = _message_parts(job, source_labels=source_labels)
     return f"{prefix}{body}{suffix}"
 
 
@@ -322,9 +324,9 @@ def _bound_message(message):
     return _truncate_utf8_body("", message, "")
 
 
-def _bound_job_message(job):
+def _bound_job_message(job, *, source_labels=None):
     """Bound an outbound job message to MAX_MESSAGE_BYTES while preserving header and reply instructions."""
-    prefix, body, suffix = _message_parts(job)
+    prefix, body, suffix = _message_parts(job, source_labels=source_labels)
     message = f"{prefix}{body}{suffix}"
     if len(message.encode("utf-8")) <= MAX_MESSAGE_BYTES:
         return message
@@ -407,12 +409,24 @@ def _resolve_target_from_list(entries, target):
 
 
 def _matches_expected_header(content, expected_header):
-    if not isinstance(content, str):
+    if not isinstance(content, str) or not isinstance(expected_header, str):
         return False
     stripped = content.lstrip()
     if not stripped:
         return False
-    return stripped.splitlines()[0] == expected_header
+    first = stripped.split("\n", 1)[0].rstrip("\r")
+    if first == expected_header:
+        return True
+    # Match canonical peer headers even if a peer's label was renamed or the peer was disabled
+    # while an uncertain delivery is still reconciling, without allowing Muse/Dot cross-matches.
+    expected_match = CANONICAL_HEADER_RE.fullmatch(expected_header)
+    actual_match = CANONICAL_HEADER_RE.fullmatch(first)
+    if expected_match and actual_match and expected_match.group(2) == actual_match.group(2):
+        expected_src = expected_match.group(1)
+        actual_src = actual_match.group(1)
+        if expected_src not in ("Muse", "Dot") and actual_src not in ("Muse", "Dot"):
+            return True
+    return False
 
 
 def send_via_cli(command, target, message, *, timeout=SEND_TIMEOUT):
@@ -725,6 +739,10 @@ class GrokCliAdapter:
                 return PROBE_RECOVERY_INTERVAL_SECONDS
             return PROBE_INTERVAL_SECONDS
 
+    def _source_labels(self):
+        raw = getattr(self.router, "peer_labels", None)
+        return raw if isinstance(raw, dict) else None
+
     def dispatch(self):
         # Deliver one queued send and reconcile one uncertain item at a time per process
         # so retries cannot overlap for the same target conversation.
@@ -763,7 +781,7 @@ class GrokCliAdapter:
         job = self.router.claim_grok_cli(target=self.target)
         if job is None:
             return False
-        text = _bound_job_message(job)
+        text = _bound_job_message(job, source_labels=self._source_labels())
         outcome, message_id, error = self.deliver(self.command, self.target, text)
         final_outcome, final_error = self.router.grok_cli_delivery(
             job["id"], outcome, message_id=message_id, error=error
@@ -794,7 +812,7 @@ class GrokCliAdapter:
         job = self.router.claim_grok_cli_reconcile(target=self.target)
         if job is None:
             return False
-        expected = header_line(job)
+        expected = header_line(job, source_labels=self._source_labels())
         if self.reconcile is reconcile_via_cli:
             getter = getattr(self.router, "last_grok_cli_message_id", None)
             after_id = getter(self.target) if callable(getter) else None

@@ -118,6 +118,29 @@ def sha256_hex(value):
     return isinstance(value, str) and SHA256.fullmatch(value) is not None
 
 
+def decode_utf8_slice(raw, *, offset, total):
+    """Decode a UTF-8 byte slice, trimming up to 3 trailing bytes split mid-codepoint."""
+    if not raw:
+        return "", b""
+    eof_raw = offset + len(raw) >= total
+    truncated_only = not eof_raw
+    for trim in range(0, 4):
+        candidate = raw if trim == 0 else raw[:-trim]
+        if not candidate:
+            break
+        try:
+            return candidate.decode("utf-8"), candidate
+        except UnicodeDecodeError as exc:
+            if eof_raw or exc.end != len(candidate) or len(candidate) - exc.start > 3:
+                truncated_only = False
+                break
+            if exc.reason != "unexpected end of data":
+                truncated_only = False
+    if truncated_only and len(raw) <= 3:
+        raise Rejected("max_bytes_too_small", 400)
+    raise Rejected("not_valid_utf8", 400)
+
+
 def _truncate_utf8(text, max_bytes):
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
@@ -260,6 +283,7 @@ class FileStore:
         ttl_seconds=DEFAULT_TTL_SECONDS,
         upload_ttl_seconds=DEFAULT_UPLOAD_TTL_SECONDS,
         chunk_size=DEFAULT_CHUNK_SIZE,
+        extra_agents=(),
     ):
         self.database = Path(database)
         self.files_dir = Path(files_dir) if files_dir is not None else Path(str(self.database) + ".d")
@@ -272,6 +296,7 @@ class FileStore:
         self.ttl_seconds = float(ttl_seconds)
         self.upload_ttl_seconds = float(upload_ttl_seconds)
         self.chunk_size = int(chunk_size)
+        self.valid_agents = frozenset((*VALID_AGENTS, *extra_agents))
         self._upload_locks_guard = threading.Lock()
         self._upload_locks = {}
         self._last_cleanup = 0.0
@@ -360,9 +385,8 @@ class FileStore:
             "is_image": bool(row["is_image"]),
         }
 
-    @staticmethod
-    def _validate_agent(agent):
-        if agent not in VALID_AGENTS:
+    def _validate_agent(self, agent):
+        if agent not in self.valid_agents:
             raise Rejected("invalid_agent", 403)
 
     def _active_bytes(self, db, now):
@@ -916,27 +940,7 @@ class FileStore:
                 "content": base64.b64encode(raw).decode("ascii"),
             }
 
-        # Trim up to 3 trailing bytes if a UTF-8 codepoint was split across max_bytes.
-        decoded = None
-        if raw:
-            trimmed = raw
-            eof_raw = offset + len(raw) >= total
-            for trim in range(0, 4):
-                candidate = trimmed if trim == 0 else trimmed[:-trim]
-                if not candidate:
-                    break
-                try:
-                    decoded = candidate.decode("utf-8")
-                    raw = candidate
-                    break
-                except UnicodeDecodeError as exc:
-                    if eof_raw or exc.end != len(candidate) or len(candidate) - exc.start > 3:
-                        break
-                    continue
-            if decoded is None:
-                raise Rejected("not_valid_utf8", 400)
-        else:
-            decoded = ""
+        decoded, raw = decode_utf8_slice(raw, offset=offset, total=total)
         next_offset = offset + len(raw)
         return {
             "file_id": file_id,

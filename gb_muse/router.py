@@ -16,6 +16,16 @@ ID = re.compile(r"[0-9a-f]{32}")
 GROK_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 NON_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 ROUTES = {"muse": {"dot", "grok"}, "dot": {"grok", "muse"}, "grok": {"dot", "muse"}}
+BUILTIN_AGENTS = ("muse", "grok", "dot")
+BUILTIN_LABELS = {"muse": "Muse", "grok": "Grok Bot", "dot": "Dot"}
+PEER_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
+RESERVED_PEER_IDS = frozenset({
+    "muse", "grok", "dot", "all", "system", "bridge", "health", "files", "inbox", "requests",
+})
+MAX_PEERS = 16
+MAX_PREVIEW_CHARS = 500
+MAX_LIST_SCAN = 500
+PEER_LABEL_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\[\]]")
 PENDING = {"queued", "delivered"}
 MAX_WAIT = 8
 MUSE_CLAIM_LEASE_SECONDS = 75
@@ -50,6 +60,7 @@ CREATE TABLE IF NOT EXISTS route_requests (
     reply_attachments TEXT
 );
 CREATE INDEX IF NOT EXISTS route_queue ON route_requests (target, state, created);
+CREATE INDEX IF NOT EXISTS route_source_created ON route_requests (source, created DESC);
 CREATE TABLE IF NOT EXISTS dot_outbox (
     id TEXT PRIMARY KEY,
     request_id TEXT NOT NULL UNIQUE,
@@ -194,12 +205,41 @@ def _decode_attachments_json(raw):
     return parsed if isinstance(parsed, list) and parsed else None
 
 
+def _preview_text(value, limit=MAX_PREVIEW_CHARS):
+    if len(value) <= limit:
+        return value, False
+    return value[:limit], True
+
+
+def _normalize_peers(peers):
+    if not peers:
+        return {}
+    if not isinstance(peers, dict) or len(peers) > MAX_PEERS:
+        raise ValueError("invalid_peers")
+    normalized = {}
+    for peer_id in sorted(peers):
+        if not isinstance(peer_id, str) or PEER_ID_RE.fullmatch(peer_id) is None or peer_id in RESERVED_PEER_IDS:
+            raise ValueError("invalid_peer_name")
+        meta = peers[peer_id]
+        label = meta.get("label") if isinstance(meta, dict) else None
+        if label is not None:
+            if (not isinstance(label, str)
+                    or PEER_LABEL_CONTROL.search(label) is not None
+                    or not 1 <= len(label.strip()) <= 40):
+                raise ValueError("invalid_peer_label")
+            clean_label = label.strip()
+        else:
+            clean_label = peer_id
+        normalized[peer_id] = {"label": clean_label}
+    return normalized
+
+
 class Router:
     def __init__(self, database, grok_ledger, notify, *, now=time.time, binding=None,
                  grok_view=None, delivery_seconds=600, reply_seconds=600, queue_limit=64,
                  wait_slots=None, muse_enabled=False, muse_session_id=None, muse_socket=None,
                  grok_cli_enabled=False, grok_cli_target=None, grok_cli_command=None,
-                 file_store=None, stop=None, changed=None, wake=None):
+                 file_store=None, peers=None, stop=None, changed=None, wake=None):
         self.database = database
         self.grok = grok_ledger
         self.grok_view = grok_view or (lambda request_id: self.grok.view(request_id, status={}))
@@ -219,6 +259,8 @@ class Router:
         self.grok_cli_enabled = bool(grok_cli_enabled)
         self.grok_cli_target = grok_cli_target if self.grok_cli_enabled else None
         self.grok_cli_command = str(grok_cli_command) if (self.grok_cli_enabled and grok_cli_command is not None) else None
+        self.peers = _normalize_peers(peers)
+        self.peer_labels = {peer_id: meta["label"] for peer_id, meta in self.peers.items()}
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -263,6 +305,7 @@ class Router:
                 db.execute("ALTER TABLE route_requests ADD COLUMN reply_attachments TEXT")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS route_reply_request_id
                 ON route_requests (reply_request_id) WHERE reply_request_id IS NOT NULL""")
+            db.execute("CREATE INDEX IF NOT EXISTS route_source_created ON route_requests (source, created DESC)")
             outbox_columns = {row[1] for row in db.execute("PRAGMA table_info(muse_outbox)")}
             if "grok_acked" not in outbox_columns:
                 db.execute("ALTER TABLE muse_outbox ADD COLUMN grok_acked INTEGER NOT NULL DEFAULT 0")
@@ -449,11 +492,26 @@ class Router:
                     session_id=coalesce(excluded.session_id, muse_status.session_id)""",
                 (1 if self.muse_enabled else 0, self.muse_socket, self.muse_session_id))
 
+    def agent_label(self, agent_id):
+        return BUILTIN_LABELS.get(agent_id) or self.peer_labels.get(agent_id) or agent_id
+
     def allowed_targets(self, source):
-        targets = set(ROUTES.get(source, set()))
+        if source in ROUTES:
+            targets = set(ROUTES[source])
+        elif source in self.peers:
+            targets = set(BUILTIN_AGENTS)
+        else:
+            return set()
         if not self.muse_enabled:
             targets.discard("muse")
         return targets
+
+    def _allowed_reply_target(self, source, target, parent_source):
+        return (
+            isinstance(target, str)
+            and target != source
+            and (target in ROUTES.get(source, set()) or target in self.peers or target == parent_source)
+        )
 
     def connect(self):
         db = sqlite3.connect(self.database, isolation_level="IMMEDIATE", timeout=5)
@@ -753,7 +811,7 @@ class Router:
             if source == "muse" and reply_to is not None:
                 parent = db.execute("SELECT * FROM route_requests WHERE id=?", (reply_to,)).fetchone()
                 if parent is not None and parent["target"] == "muse":
-                    if not isinstance(target, str) or target not in ROUTES.get(source, set()):
+                    if not self._allowed_reply_target(source, target, parent["source"]):
                         raise Rejected("route_not_allowed", 403)
                     saved_reply = self._answer_inbound_muse(
                         db, parent, target, request_id, text, now,
@@ -769,7 +827,7 @@ class Router:
                 if parent is not None and parent["target"] == "grok" and parent["grok_cli_delivery"]:
                     # Allow replying to an inbound Muse request even when muse_gadget is disabled
                     # (Muse is waiting synchronously in degraded mode).
-                    if not isinstance(target, str) or target not in ROUTES.get(source, set()):
+                    if not self._allowed_reply_target(source, target, parent["source"]):
                         raise Rejected("route_not_allowed", 403)
                     saved_reply = self._answer_inbound_grok(
                         db, parent, target, request_id, text, now,
@@ -803,7 +861,7 @@ class Router:
                         WHERE target=? AND deadline>? AND (
                             state IN ('queued','handoff')
                             OR (state='delivered' AND target!='muse' AND grok_cli_delivery=0
-                                AND muse_push=0 AND grok_push=0)
+                                AND muse_push=0 AND grok_push=0 AND source IN ('muse','grok','dot'))
                         )""", (target, now)).fetchone()[0]
                     if count >= self.queue_limit:
                         raise Rejected("queue_full", 429)
@@ -921,7 +979,7 @@ class Router:
             return None, None
         return row["state"], row["next_attempt"]
 
-    def snapshot(self, row, *, db=None):
+    def snapshot(self, row, *, db=None, hydrate_attachments=True):
         state = row["state"]
         result = {"request_id": row["id"], "state": state}
         observed_at = self.now()
@@ -970,13 +1028,15 @@ class Router:
             return {**result, "state": "delivery_failed", "error": phase}
         if state == "answered":
             result.update(reply=row["reply"], kind=row["kind"])
-            reply_attachments = self._hydrate_attachments(row["reply_attachments"]) if "reply_attachments" in row.keys() else None
-            if reply_attachments:
-                result["attachments"] = reply_attachments
+            if hydrate_attachments:
+                reply_attachments = self._hydrate_attachments(row["reply_attachments"]) if "reply_attachments" in row.keys() else None
+                if reply_attachments:
+                    result["attachments"] = reply_attachments
         elif state in PENDING and row["deadline"] <= observed_at and not (
             state == "delivered" and (
                 row["target"] == "muse" or row["grok_cli_delivery"]
                 or row["muse_push"] or row["grok_push"]
+                or row["source"] not in BUILTIN_AGENTS
             )
         ):
             if state == "queued" and row["grok_cli_delivery"]:
@@ -1076,6 +1136,80 @@ class Router:
                     self.changed.wait(min(0.5, remaining))
             else:
                 time.sleep(min(0.25, remaining))
+
+    def list_requests(self, source, *, state="all", to=None, limit=20):
+        if state not in ("all", "pending", "answered", "failed"):
+            raise Rejected("invalid_query", 400)
+        if to is not None and to not in BUILTIN_AGENTS:
+            raise Rejected("invalid_query", 400)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise Rejected("invalid_query", 400)
+
+        now = self.now()
+        sql = "SELECT * FROM route_requests WHERE source=?"
+        params = [source]
+        if to is not None:
+            sql += " AND target=?"
+            params.append(to)
+        if state == "pending":
+            sql += " AND state IN ('queued','delivered','handoff','forwarded')"
+        elif state == "answered":
+            sql += " AND state IN ('answered','handoff','forwarded')"
+        elif state == "failed":
+            sql += (" AND (state IN ('expired','delivery_failed','handoff','forwarded')"
+                    " OR (state IN ('queued','delivered') AND deadline<=?))")
+            params.append(now)
+        sql += " ORDER BY created DESC, rowid DESC"
+
+        items = []
+        scanned = 0
+        has_more = False
+        with closing(self.connect_ro()) as db:
+            cursor = db.execute(sql, params)
+            for row in cursor:
+                scanned += 1
+                snap = self.snapshot(row, db=db, hydrate_attachments=False)
+                snap_state = snap["state"]
+                if state == "pending" and snap_state not in PENDING:
+                    pass
+                elif state == "answered" and snap_state != "answered":
+                    pass
+                elif state == "failed" and snap_state not in ("expired", "delivery_failed"):
+                    pass
+                else:
+                    text_preview, text_truncated = _preview_text(row["text"])
+                    has_reply = isinstance(snap.get("reply"), str)
+                    item = {
+                        "request_id": row["id"],
+                        "to": row["target"],
+                        "state": snap_state,
+                        "reply_to": row["reply_to"],
+                        "text_preview": text_preview,
+                        "text_truncated": text_truncated,
+                        "has_attachments": bool(row["attachments"]),
+                        "has_reply_attachments": bool(row["reply_attachments"]) if has_reply else False,
+                        "created": row["created"],
+                        "delivered_at": row["delivered_at"],
+                        "deadline": row["deadline"],
+                    }
+                    if has_reply:
+                        reply_preview, reply_truncated = _preview_text(snap["reply"])
+                        item["reply_preview"] = reply_preview
+                        item["reply_truncated"] = reply_truncated
+                        item["kind"] = snap.get("kind") or "answer"
+                    if snap.get("error"):
+                        item["error"] = snap["error"]
+                    for key in ("delivery", "muse_delivery", "grok_delivery"):
+                        if key in snap:
+                            item[key] = snap[key]
+                    items.append(item)
+                    if len(items) > limit:
+                        has_more = True
+                        break
+                if scanned >= MAX_LIST_SCAN:
+                    has_more = cursor.fetchone() is not None
+                    break
+        return {"requests": items[:limit], "has_more": has_more}
 
     def maintenance(self):
         now = self.now()
@@ -1198,7 +1332,7 @@ class Router:
                 WHERE deadline<=?
                   AND (state='queued' OR (
                       state='delivered' AND target!='muse' AND grok_cli_delivery=0
-                      AND muse_push=0 AND grok_push=0
+                      AND muse_push=0 AND grok_push=0 AND source IN ('muse','grok','dot')
                   ))
                   AND (dot_inflight_until IS NULL OR dot_inflight_until<=?)
                   AND NOT EXISTS (
@@ -1368,7 +1502,8 @@ class Router:
                 push_to_grok = self._can_push_grok(row)
                 async_delivered = bool(
                     ((row["source"] == "muse" and row["muse_push"])
-                     or (row["source"] == "grok" and row["grok_push"]))
+                     or (row["source"] == "grok" and row["grok_push"])
+                     or row["source"] not in BUILTIN_AGENTS)
                     and row["state"] in ("delivered", "expired") and row["delivered_at"] is not None
                 )
                 on_time = row["state"] in PENDING and row["deadline"] > now

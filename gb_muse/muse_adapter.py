@@ -69,10 +69,11 @@ def _format_attachments(attachments, *, inline_file_id=None):
     return "\n".join(lines)
 
 
-def _message_parts(job, *, inline_file_id=None):
+def _message_parts(job, *, inline_file_id=None, source_labels=None):
     """Split an outbound Muse message into (prefix, body, suffix) for body-only truncation."""
+    labels = {**source_labels, **SOURCE_LABELS} if source_labels else SOURCE_LABELS
     source = job["source"]
-    source_label = SOURCE_LABELS.get(source, source)
+    source_label = labels.get(source, source)
     request_id = job["request_id"]
     kind = job["kind"]
     body = job["text"]
@@ -109,9 +110,9 @@ def _message_parts(job, *, inline_file_id=None):
     return prefix, body, ""
 
 
-def format_message(job, *, inline_file_id=None):
+def format_message(job, *, inline_file_id=None, source_labels=None):
     """Format an outbound Muse message with explicit origin and request ID."""
-    prefix, body, suffix = _message_parts(job, inline_file_id=inline_file_id)
+    prefix, body, suffix = _message_parts(job, inline_file_id=inline_file_id, source_labels=source_labels)
     return prefix + body + suffix
 
 
@@ -140,9 +141,9 @@ def _bound_message(session_id, message):
     return {"session_id": session_id, "message": _truncate_within_limit(session_id, "", message, "")}
 
 
-def _bound_job_message(session_id, job, *, inline_file_id=None):
+def _bound_job_message(session_id, job, *, inline_file_id=None, source_labels=None):
     """Bound an outbound job message by truncating only its body when exceeding MAX_REQUEST_LINE."""
-    prefix, body, suffix = _message_parts(job, inline_file_id=inline_file_id)
+    prefix, body, suffix = _message_parts(job, inline_file_id=inline_file_id, source_labels=source_labels)
     full = prefix + body + suffix
     if len(_encoded_line_bytes(session_id, full)) <= MAX_REQUEST_LINE:
         return full
@@ -320,6 +321,10 @@ class MuseAdapter:
             }
             self._probe_cache = (self.now(), dict(live))
 
+    def _source_labels(self):
+        raw = getattr(self.router, "peer_labels", None)
+        return raw if isinstance(raw, dict) else None
+
     def dispatch(self):
         # Deliver one claimed outbox item at a time per process so retries and
         # socket timeouts cannot overlap for the same side chat.
@@ -357,7 +362,9 @@ class MuseAdapter:
         if job is None:
             return False
         inline_file_id, image = self._select_inline_image(job)
-        text = _bound_job_message(self.session_id, job, inline_file_id=inline_file_id)
+        text = _bound_job_message(
+            self.session_id, job, inline_file_id=inline_file_id, source_labels=self._source_labels()
+        )
         if image is not None:
             outcome, message_id, error = self.deliver(
                 self.socket_path, self.session_id, text, image=image

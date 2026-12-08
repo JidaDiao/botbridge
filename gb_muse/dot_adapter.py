@@ -106,6 +106,18 @@ REPLY_EVENT_SCHEMA = {
 EVENT_SCHEMAS = (EVENT_SCHEMA, REPLY_EVENT_SCHEMA)
 
 
+def event_schemas(peer_names=()):
+    if not peer_names:
+        return EVENT_SCHEMAS
+    payload_props = dict(EVENT_SCHEMA["payloadSchema"]["properties"])
+    payload_props["source"] = {"enum": ["muse", "grok", *peer_names]}
+    created = {
+        **EVENT_SCHEMA,
+        "payloadSchema": {**EVENT_SCHEMA["payloadSchema"], "properties": payload_props},
+    }
+    return (created, REPLY_EVENT_SCHEMA)
+
+
 def tool(name, description, properties, required, *, read_only=False, destructive=False):
     return {
         "name": name,
@@ -648,6 +660,10 @@ class DotAdapter:
             return tool_output({"error": exc.code}, error=True)
         return tool_output(result)
 
+    def _peer_names(self):
+        raw = getattr(self.router, "peers", None)
+        return tuple(raw) if isinstance(raw, dict) else ()
+
     def result_for(self, method, params):
         if method == "initialize":
             version = params.get("protocolVersion")
@@ -658,7 +674,7 @@ class DotAdapter:
         if method == "ping":
             return {}
         if method == "events/list":
-            return {"events": list(EVENT_SCHEMAS)}
+            return {"events": list(event_schemas(self._peer_names()))}
         if method == "events/subscribe":
             return self.subscribe(params)
         if method == "events/unsubscribe":

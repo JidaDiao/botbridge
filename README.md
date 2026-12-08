@@ -139,6 +139,94 @@ python3 client.py --config muse.json muse file list
 - **Muse / Grok Bot**：通过 `client.py` 走 `/v2/files`（≤ `512 KiB` 单步直传，> `512 KiB` 自动分片断点续传，下载流式写入并核验 SHA-256）。
 - **Dot**：通过 MCP 工具 `list_files`、`read_file`（UTF-8 边界安全分片读文本，≤ 2 MiB 图片返回原生 MCP 图像块）、`upload_file`（≤ 128 KiB）和 `upload_file_chunk`（分片上传）收发文件，在 `send_request` / `submit_reply` 中传入 `attachments`。
 
+### 接入 Coding Agent（本地 stdio MCP）
+
+支持把 **Codex**、**Claude Code**、**Antigravity** 等本机 coding agent 作为受限外部参与方（`peers`）接入 Botbridge：
+
+- **交互边界**：Coding Agent 只能主动向 `muse`、`grok`、`dot` 发起委托、同向追问（`reply_to`）、拉取答复与收发文件，**不能被三方或其他 Coding Agent 主动发起请求唤醒**（三方仅可通过 `--reply-to` / `submit_reply` 回复来自该 Coding Agent 的委托）。
+- **超时与回退语义**：发往异步通道（`muse_gadget`、`grok_cli`、`dot`）的委托在成功送达（`delivered`）后不再受答复超时关单限制，晚到答复仍可由 `get_result` / `list_requests` 取回；仅在未启用 Grok CLI（退化 Webhook + Helper 模式）时，`grok` 委托按服务端 `deadline` 到期失效。
+- **零第三方依赖**：本地 stdio MCP Server（`gb_muse.mcp_server`）仅使用 Python 标准库与现有 `/v2/` HTTPS 接口，无需额外暴露公网端点。
+
+#### 1. 在服务端 `bridge.json` 配置 `peers`
+
+为每个需要区分身份的 Coding Agent 分别生成令牌，并将 SHA-256 写入 `bridge.json`（需已启用 `dot_mcp_key` 统一路由；不配置 `peers` 或增删 peer 均不影响现有 SQLite 账本绑定）：
+
+```sh
+python3 -c 'import hashlib, secrets; token = secrets.token_urlsafe(32); print("Peer token:", token); print("SHA-256:", hashlib.sha256(token.encode()).hexdigest())'
+```
+
+```json
+"peers": {
+  "codex": {
+    "token_sha256": "REPLACE_WITH_SHA256_OF_CODEX_TOKEN",
+    "label": "Codex",
+    "enabled": true
+  },
+  "claude": {
+    "token_sha256": "REPLACE_WITH_SHA256_OF_CLAUDE_TOKEN",
+    "label": "Claude Code"
+  },
+  "antigravity": {
+    "token_sha256": "REPLACE_WITH_SHA256_OF_ANTIGRAVITY_TOKEN",
+    "label": "Antigravity"
+  }
+}
+```
+
+#### 2. 创建本机 `0600` 配置文件并挂载到客户端
+
+复制 [examples/peer.example.json](examples/peer.example.json)（例如 `~/.config/botbridge/codex.json`）并设为 `0600` 权限，填入 `base`、对应 `token` 与 `peer`（可选身份校验字段）：
+
+```sh
+mkdir -p -m 700 ~/.config/botbridge
+install -m 600 examples/peer.example.json ~/.config/botbridge/codex.json
+```
+
+各客户端挂载示例（把 `/path/to/botbridge` 与 `~/.config/botbridge/<peer>.json` 替换为本机实际路径）：
+
+- **Codex**（`~/.codex/config.toml`）：
+  ```toml
+  [mcp_servers.botbridge]
+  command = "python3"
+  args = ["-m", "gb_muse.mcp_server", "--config", "/Users/you/.config/botbridge/codex.json"]
+  env = { PYTHONPATH = "/path/to/botbridge" }
+  ```
+- **Claude Code**（项目 `.mcp.json` 或 `claude mcp add`）：
+  ```sh
+  claude mcp add --transport stdio -e PYTHONPATH=/path/to/botbridge botbridge -- \
+    python3 -m gb_muse.mcp_server --config ~/.config/botbridge/claude.json
+  ```
+- **Antigravity**（`mcp_config.json`）：
+  ```json
+  {
+    "mcpServers": {
+      "botbridge": {
+        "command": "python3",
+        "args": ["-m", "gb_muse.mcp_server", "--config", "/Users/you/.config/botbridge/antigravity.json"],
+        "env": { "PYTHONPATH": "/path/to/botbridge" }
+      }
+    }
+  }
+  ```
+
+#### 3. 提供的 MCP 工具（9 个）
+
+| 工具名 | 作用 |
+| --- | --- |
+| `get_status` | 查看本机 peer 身份、`muse`/`grok`/`dot` 在线与排队状态及文件限额 |
+| `send_request` | 向 `muse` / `grok` / `dot` 发起新委托或 `reply_to` 追问（支持 `file_paths` / `file_ids`，`wait_seconds` 支持 `0..120`，默认 `0` 立即返回 `request_id`） |
+| `get_result` | 查询或长等待（`0..120` 秒分段轮询）单条出站请求的结果与附件 |
+| `list_requests` | 列出本 peer 近期出站请求摘要与预览，便于跨会话或上下文压缩后找回 `request_id` |
+| `list_files` | 列出桥接文件库中的活跃文件 |
+| `upload_file` | 上传本地文件（≤ 50 MiB，自动 512 KiB 分片）返回 `file_id` |
+| `download_file` | 流式下载桥接文件到指定路径/目录并核验 SHA-256 |
+| `read_file` | 通过 `Range` 分片读取 UTF-8 文本、base64 或查看 ≤ 2 MiB 原生图片块 |
+| `delete_file` | 删除本 peer 自己上传的桥接文件 |
+
+#### 4. 上线同步提示
+
+启用 `peers` 后，除了重启服务端 `gb-muse.service`，还需将最新版 [client.py](gb_muse/client.py) 同步到 Muse 与 Grok Bot 运行环境（本次放宽 `--to` 校验后，以后再增删 peer 无需重新分发 `client.py`），并在 Dot 侧刷新一次 MCP 连接器以拉取包含新 `source` 枚举的 `bridge.request.created` Schema。
+
 ## 运行面板
 
 在桥接主机上运行以下命令，然后打开 [本地面板](http://127.0.0.1:8765/)。

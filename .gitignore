@@ -11,6 +11,10 @@ muse.json
 grok.json
 grok-helper.json
 grok-outbound.json
+peer.json
+codex.json
+claude.json
+antigravity.json
 *.sqlite*
 *.db
 *.db-*

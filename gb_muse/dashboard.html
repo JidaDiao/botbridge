@@ -264,10 +264,18 @@
     const key = JSON.stringify([run?.id, run?.phase, messages]);
     if (key === threadKey) return;
     threadKey = key;
-    const dot = messages.some(record => record.source === 'dot');
-    const muse = messages.some(record => record.side === 'muse' && record.source !== 'dot');
-    $('room-source').textContent = dot ? (muse ? 'Muse / Dot' : 'Dot') : 'Muse';
-    $('room-source-avatar').textContent = dot ? (muse ? 'M/D' : 'D') : 'M';
+    const rawSources = new Set(
+      messages.filter(record => record.side === 'muse').map(record => record.source || 'muse')
+    );
+    const sourceLabels = [];
+    if (rawSources.has('muse')) sourceLabels.push('Muse');
+    if (rawSources.has('dot')) sourceLabels.push('Dot');
+    for (const src of rawSources) {
+      if (src !== 'muse' && src !== 'dot') sourceLabels.push(src);
+    }
+    $('room-source').textContent = sourceLabels.length ? sourceLabels.join(' / ') : 'Muse';
+    $('room-source-avatar').textContent = sourceLabels.length ?
+      sourceLabels.map(name => name[0].toUpperCase()).slice(0, 3).join('/') : 'M';
     const chat = $('chat');
     const oldTop = chat.scrollTop;
     const oldHeight = chat.scrollHeight;
@@ -280,7 +288,10 @@
       const head = el('div', '', 'who muted');
       const detail = grok ? [kinds[record.kind], record.delivered ? '已交付' : '待确认交付'] :
         [states[record.state], endings[record.wait_end ?? record.wait_window]];
-      head.append(el('strong', grok ? 'Grok Bot' : record.source === 'dot' ? 'Dot' : 'Muse'), el('time', time(record.at)),
+      const senderLabel = grok ? 'Grok Bot' :
+        record.source === 'dot' ? 'Dot' :
+        (record.source && record.source !== 'muse' ? record.source : 'Muse');
+      head.append(el('strong', senderLabel), el('time', time(record.at)),
         el('span', detail.filter(Boolean).join(' · ')));
       const bubble = el('div', '', 'bubble');
       bubble.append(el('span', (record.reply_to ? '回复委托 ' : '委托 ') + short(record.reply_to ?? record.id), 'muted code'),

@@ -1,0 +1,5 @@
+{
+  "base": "https://bridge.example.org",
+  "token": "REPLACE_WITH_GENERATED_PEER_TOKEN",
+  "peer": "codex"
+}
