@@ -195,7 +195,8 @@
     grok_cli_delivery_accepted:'Grok CLI 推送成功', grok_cli_delivery_failed:'Grok CLI 推送失败',
     grok_cli_delivery_uncertain:'Grok CLI 送达待核对', grok_cli_reconciled:'Grok CLI 核对已送达',
     grok_cli_outbox_expired:'Grok CLI 队列到期',
-    grok_cli_available:'Grok CLI 在线', grok_cli_unavailable:'Grok CLI 离线'};
+    grok_cli_available:'Grok CLI 在线', grok_cli_unavailable:'Grok CLI 离线',
+    file_uploaded:'文件已上传', file_deleted:'文件已删除', file_expired_cleaned:'过期文件已清理'};
 
   const step = 60;
   let wake = '', limit = step, auto = true, older = false;
@@ -430,11 +431,17 @@
         ? ['Dot 回包订阅到期', time(replyExpiry / 1000)]
         : ['Dot 回包订阅', '待订阅']);
     }
+    const fileRows = [];
+    if (routing.files) {
+      const mb = (routing.files.total_bytes / 1048576).toFixed(2);
+      fileRows.push(['文件存储', routing.files.count + ' 个活跃文件 · ' + mb + ' MiB · 近24h上传 ' + routing.files.recent_24h + ' 个']);
+    }
     rows('routing-meta', [
       ...counts,
       ...museRows,
       ...grokCliRows,
-      ...dotRows
+      ...dotRows,
+      ...fileRows
     ]);
   }
   function schedule() {

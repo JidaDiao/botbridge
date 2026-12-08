@@ -8,8 +8,10 @@ import hashlib
 from http.client import HTTPException
 import json
 import math
+import mimetypes
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sqlite3
@@ -27,6 +29,10 @@ ROUTED_PENDING = {"queued", "delivered"}
 ROUTED_TERMINAL = {"answered", "reply_saved", "delivery_failed", "expired"}
 ROUTED_TIMEOUT = 300
 ROUTED_POLL_SECONDS = 8
+FILE_CHUNK_SIZE = 512 * 1024
+FILE_STREAM_BLOCK = 64 * 1024
+FILE_ID_RE = re.compile(r"[0-9a-f]{32}")
+MAX_ATTACHMENTS = 8
 MESSAGES = {
     "idle_no_reply": "桥接讨论连续十分钟没有新的收发活动，本次等待已结束。请另发请求询问原任务的进展或结果。",
     "work_unknown": "已等待十分钟仍未收到回复，Grok 的工作状态未知。请另发一条普通请求，询问原任务的进展或结果。",
@@ -46,6 +52,11 @@ LOCAL_ERROR_MESSAGES = {
     "invalid_routed_destination": "当前角色不支持发往该目标（Muse 支持 dot/grok，Grok Bot 支持 dot/muse）。",
     "routed_operation_required": "该参数或命令仅适用于统一路由（/v2）操作。",
     "operation_not_found_in_journal": "本地操作日志中未找到该操作编号，请核对配置文件与操作编号。",
+    "file_not_found_local": "本地文件不存在或不是普通文件。",
+    "file_already_exists": "目标文件已存在（如需覆盖请追加 --force）。",
+    "too_many_attachments": "单条委托或回复最多只能附带 8 个文件。",
+    "invalid_file_id": "file_id 必须是 32 位小写十六进制字符串。",
+    "attachments_require_routed_ask": "发送附件仅适用于统一路由（请指定 --to grok/dot/muse）。",
 }
 
 
@@ -162,8 +173,203 @@ def post(url, token, data, timeout=20, *, attempts=1, expect_bridge=False):
                         method="POST")
 
 
-def emit(data, stream=sys.stdout):
-    print(json.dumps(data, ensure_ascii=False), file=stream, flush=True)
+def request_binary(url, token, data_bytes, *, timeout=60, attempts=3, headers=None,
+                   method="POST", success=(200, 201)):
+    request_headers = {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(data_bytes)),
+        **(headers or {}),
+    }
+    request = urllib.request.Request(url, data=data_bytes, headers=request_headers, method=method)
+    for attempt in range(attempts):
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+                if response.status not in success:
+                    raise ValueError("unexpected_success_status")
+                if response.headers.get("X-GB-Muse") != "1":
+                    raise ValueError("unexpected_response_origin")
+                value = json.loads(response.read(MAX_BODY * 4))
+                if not isinstance(value, dict):
+                    raise ValueError("invalid_response")
+                return value
+        except urllib.error.HTTPError as exc:
+            with exc:
+                try:
+                    code = json.loads(exc.read(4096)).get("error")
+                except (ValueError, OSError, HTTPException, AttributeError):
+                    code = None
+            from_bridge = exc.headers.get("X-GB-Muse") == "1"
+            error = APIError(code or "http_" + str(exc.code), exc.code, bridge_response=from_bridge,
+                             retry_after=retry_delay(exc.headers.get("Retry-After")) if exc.code == 429 else 0)
+            if exc.code not in (408, 502, 503, 504) and from_bridge:
+                raise error from None
+        except urllib.error.URLError as exc:
+            error = APIError("transport_" + type(exc.reason).__name__,
+                             not_sent=isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)))
+        except (OSError, HTTPException, ValueError) as exc:
+            error = APIError("transport_" + type(exc).__name__,
+                             not_sent=isinstance(exc, (ConnectionRefusedError, socket.gaierror)))
+        if attempt + 1 < attempts:
+            time.sleep(0.5 * 2 ** attempt)
+    raise error
+
+
+def sanitize_local_filename(value):
+    parts = [part for part in re.split(r"[/\\]+", str(value or "")) if part]
+    base = parts[-1] if parts else ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", base).strip().lstrip(".")
+    if not cleaned or cleaned in (".", ".."):
+        return "download.bin"
+    return cleaned
+
+
+def _local_file_digest(path):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while True:
+            block = handle.read(FILE_STREAM_BLOCK)
+            if not block:
+                break
+            digest.update(block)
+            size += len(block)
+    return size, digest.hexdigest()
+
+
+def upload_file_to_bridge(base, token, headers, path, *, name=None, mime=None, chunk_size=FILE_CHUNK_SIZE):
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+        raise ValueError("file_not_found_local")
+    filename = sanitize_local_filename(name if name is not None else file_path.name)
+    mime_type = mime or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    size_bytes, sha256_hex = _local_file_digest(file_path)
+    upload_id = secrets.token_hex(16)
+    if size_bytes <= chunk_size:
+        raw = file_path.read_bytes()
+        upload_headers = {
+            **headers,
+            "X-File-Name": urllib.parse.quote(filename, safe=""),
+            "X-File-Mime": mime_type,
+            "X-File-Sha256": sha256_hex,
+            "X-Upload-Id": upload_id,
+        }
+        try:
+            return request_binary(base + "/v2/files", token, raw, headers=upload_headers, method="POST")
+        except APIError as exc:
+            if not (exc.status == 413 and exc.bridge_response):
+                raise
+            upload_id = secrets.token_hex(16)
+
+    init_payload = {
+        "upload_id": upload_id,
+        "filename": filename,
+        "mime_type": mime_type,
+        "total_size": size_bytes,
+        "sha256": sha256_hex,
+    }
+    init_res = request_json(
+        base + "/v2/files/uploads", token, init_payload,
+        headers=headers, attempts=3, expect_bridge=True, success=(200, 201), method="POST",
+    )
+    server_chunk = init_res.get("chunk_size")
+    step = server_chunk if type(server_chunk) is int and server_chunk > 0 else chunk_size
+    offset = int(init_res.get("uploaded_bytes", 0))
+    if init_res.get("state") == "completed" and isinstance(init_res.get("file"), dict):
+        return init_res["file"]
+    with file_path.open("rb") as handle:
+        handle.seek(offset)
+        while offset < size_bytes:
+            chunk = handle.read(step)
+            if not chunk:
+                break
+            request_binary(
+                f"{base}/v2/files/uploads/{upload_id}/chunks?offset={offset}",
+                token, chunk, headers=headers, method="PUT", success=(200,),
+            )
+            offset += len(chunk)
+    return request_json(
+        f"{base}/v2/files/uploads/{upload_id}/complete",
+        token, {"sha256": sha256_hex},
+        headers=headers, attempts=3, expect_bridge=True, success=(200, 201), method="POST",
+    )
+
+
+def download_file_from_bridge(base, token, headers, file_id, *, out_path=None, out_dir=None, force=False):
+    if not FILE_ID_RE.fullmatch(file_id):
+        raise ValueError("invalid_file_id")
+    meta = request_json(
+        f"{base}/v2/files/{file_id}", token, None,
+        headers=headers, attempts=3, expect_bridge=True, success=(200,), method="GET",
+    )
+    if out_path is not None:
+        dest = Path(out_path).expanduser()
+    elif out_dir is not None:
+        dest = Path(out_dir).expanduser() / sanitize_local_filename(meta.get("filename"))
+    else:
+        dest = Path.cwd() / sanitize_local_filename(meta.get("filename"))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and not force:
+        raise ValueError("file_already_exists")
+
+    tmp_path = dest.parent / f".{dest.name}.{secrets.token_hex(8)}.tmp"
+    request_headers = {"Authorization": "Bearer " + token, **(headers or {})}
+    req = urllib.request.Request(f"{base}/v2/files/{file_id}/content", headers=request_headers, method="GET")
+    last_error = None
+    try:
+        for attempt in range(3):
+            digest = hashlib.sha256()
+            written = 0
+            try:
+                with urllib.request.build_opener(NoRedirect()).open(req, timeout=60) as response:
+                    if response.status != 200:
+                        raise ValueError("unexpected_success_status")
+                    if response.headers.get("X-GB-Muse") != "1":
+                        raise ValueError("unexpected_response_origin")
+                    expected_sha = response.headers.get("X-File-Sha256") or meta.get("sha256")
+                    with tmp_path.open("wb") as out:
+                        while True:
+                            block = response.read(FILE_STREAM_BLOCK)
+                            if not block:
+                                break
+                            out.write(block)
+                            digest.update(block)
+                            written += len(block)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    actual_sha = digest.hexdigest()
+                    if expected_sha and not secrets.compare_digest(actual_sha, expected_sha.lower()):
+                        raise APIError("sha256_mismatch")
+                    os.replace(tmp_path, dest)
+                    return {**meta, "saved_to": str(dest), "bytes_written": written}
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    try:
+                        code = json.loads(exc.read(4096)).get("error")
+                    except (ValueError, OSError, HTTPException, AttributeError):
+                        code = None
+                from_bridge = exc.headers.get("X-GB-Muse") == "1"
+                last_error = APIError(code or "http_" + str(exc.code), exc.code, bridge_response=from_bridge)
+                if exc.code not in (408, 502, 503, 504) and from_bridge:
+                    raise last_error from None
+            except urllib.error.URLError as exc:
+                last_error = APIError("transport_" + type(exc.reason).__name__)
+            except (OSError, HTTPException, ValueError) as exc:
+                last_error = APIError("transport_" + type(exc).__name__)
+            if attempt < 2:
+                time.sleep(0.5 * 2 ** attempt)
+        raise last_error
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def emit(data, stream=None):
+    target = sys.stdout if stream is None else stream
+    print(json.dumps(data, ensure_ascii=False), file=target, flush=True)
 
 
 class Journal:
@@ -274,6 +480,78 @@ def routed_identity(role, cfg):
     return token, hashlib.sha256(token.encode("utf-8")).hexdigest(), {}
 
 
+def file_identity(role, cfg):
+    if role == "grok" and "wake" in cfg:
+        return cfg["token"], {"X-Bridge-Wake": cfg["wake"]}
+    token, _, headers = routed_identity(role, cfg)
+    return token, headers
+
+
+def _resolve_ask_attachments(base, token, headers, args):
+    local_files = getattr(args, "file", None) or []
+    existing_ids = getattr(args, "file_id", None) or []
+    for fid in existing_ids:
+        if not FILE_ID_RE.fullmatch(fid):
+            raise ValueError("invalid_file_id")
+    if len(local_files) + len(existing_ids) > MAX_ATTACHMENTS:
+        raise ValueError("too_many_attachments")
+    if not local_files and not existing_ids:
+        return None
+    uploaded = []
+    for path in local_files:
+        meta = upload_file_to_bridge(base, token, headers, path)
+        uploaded.append(meta["file_id"])
+    deduped = []
+    seen = set()
+    for fid in [*uploaded, *existing_ids]:
+        if fid not in seen:
+            seen.add(fid)
+            deduped.append(fid)
+    return deduped
+
+
+def perform_file(role, args, cfg, base):
+    action = args.file_action
+    try:
+        if action in ("info", "download"):
+            token, headers = file_identity(role, cfg)
+        else:
+            token, _, headers = routed_identity(role, cfg)
+        if action == "upload":
+            result = upload_file_to_bridge(base, token, headers, args.path, name=args.name, mime=args.mime)
+        elif action == "download":
+            result = download_file_from_bridge(
+                base, token, headers, args.file_id,
+                out_path=args.out, out_dir=args.out_dir, force=args.force,
+            )
+        elif action == "list":
+            result = request_json(
+                f"{base}/v2/files?limit={args.limit}", token, None,
+                headers=headers, attempts=3, expect_bridge=True, success=(200,), method="GET",
+            )
+        elif action == "info":
+            if not FILE_ID_RE.fullmatch(args.file_id):
+                raise ValueError("invalid_file_id")
+            result = request_json(
+                f"{base}/v2/files/{args.file_id}", token, None,
+                headers=headers, attempts=3, expect_bridge=True, success=(200,), method="GET",
+            )
+        else:
+            if not FILE_ID_RE.fullmatch(args.file_id):
+                raise ValueError("invalid_file_id")
+            result = request_json(
+                f"{base}/v2/files/{args.file_id}", token, None,
+                headers=headers, attempts=3, expect_bridge=True, success=(200,), method="DELETE",
+            )
+        emit(result)
+        return 0
+    except APIError as exc:
+        rejected = exc.bridge_response and 400 <= (exc.status or 0) < 500 and exc.status != 408
+        code = exc.code if exc.bridge_response or exc.status is None else f"http_{exc.status}"
+        emit({"state": "request_rejected" if rejected else "bridge_unavailable", "error": code})
+        return 1
+
+
 def perform_routed(role, command, args, cfg, journal, base):
     token, peer, headers = routed_identity(role, cfg)
     target = json.dumps([role, base, peer], ensure_ascii=False)
@@ -281,10 +559,21 @@ def perform_routed(role, command, args, cfg, journal, base):
         destination = args.to
         if destination not in ({"grok", "dot"} if role == "muse" else {"dot", "muse"}):
             raise ValueError("invalid_routed_destination")
+        try:
+            attachments = _resolve_ask_attachments(base, token, headers, args)
+        except APIError as exc:
+            rejected = exc.bridge_response and 400 <= (exc.status or 0) < 500 and exc.status != 408
+            code = exc.code if exc.bridge_response or exc.status is None else f"http_{exc.status}"
+            emit({"state": "request_rejected" if rejected else "bridge_unavailable",
+                  "error": code, "intake": "rejected" if rejected else "unknown",
+                  "message": "上传附件失败，本次委托未发出。"})
+            return 1
         payload = {"request_id": secrets.token_hex(16), "to": destination,
                    "text": args.text if args.text is not None else sys.stdin.read()}
         if args.reply_to:
             payload["reply_to"] = args.reply_to
+        if attachments:
+            payload["attachments"] = attachments
         operation = journal.save(ROUTED_SUBMIT, payload, target=target)
     else:
         operation = args.operation
@@ -370,11 +659,17 @@ def perform_routed(role, command, args, cfg, journal, base):
 def perform(role, command, args, cfg, journal):
     local = cfg.get("allow_local") is True
     base = endpoint(cfg["base"], local, origin=True)
+    if command == "file":
+        return perform_file(role, args, cfg, base)
     if command == "pending":
         emit({"operations": journal.incomplete()})
         return 0
     is_routed_ask = command == "ask" and (getattr(args, "to", None) is not None or role == "grok")
     is_routed_replay = command in ("retry", "recover") and journal.route(args.operation) == ROUTED_SUBMIT
+    if not is_routed_ask and command == "ask" and (
+        getattr(args, "file", None) or getattr(args, "file_id", None)
+    ):
+        raise ValueError("attachments_require_routed_ask")
     if is_routed_ask or is_routed_replay:
         return perform_routed(role, command, args, cfg, journal, base)
     if getattr(args, "timeout", None) is not None or (role == "grok" and command == "recover"):
@@ -495,6 +790,8 @@ def main():
     ask.add_argument("--text")
     ask.add_argument("--reply-to")
     ask.add_argument("--to", choices=("dot", "grok", "muse"))
+    ask.add_argument("--file", action="append", default=[], help="local file path to upload and attach (max 8)")
+    ask.add_argument("--file-id", action="append", default=[], help="existing bridge file_id to attach (max 8)")
     ask.add_argument("--timeout", type=positive_seconds, help="local wait limit for a routed request in seconds")
     wait = sub.add_parser("wait")
     wait.add_argument("--limit", type=int, default=4)
@@ -511,9 +808,27 @@ def main():
         replay.add_argument("--original-target", nargs=2, metavar=("BASE", "CHAT_OR_WAKE"),
                             help="bind an old journal entry to its verified original bridge and chat or wake")
     sub.add_parser("pending")
+    file_cmd = sub.add_parser("file")
+    file_sub = file_cmd.add_subparsers(dest="file_action", required=True)
+    file_up = file_sub.add_parser("upload")
+    file_up.add_argument("path")
+    file_up.add_argument("--name")
+    file_up.add_argument("--mime")
+    file_dl = file_sub.add_parser("download")
+    file_dl.add_argument("file_id")
+    dl_dest = file_dl.add_mutually_exclusive_group()
+    dl_dest.add_argument("--out")
+    dl_dest.add_argument("--out-dir")
+    file_dl.add_argument("--force", action="store_true")
+    file_ls = file_sub.add_parser("list")
+    file_ls.add_argument("--limit", type=int, default=20)
+    file_info = file_sub.add_parser("info")
+    file_info.add_argument("file_id")
+    file_del = file_sub.add_parser("delete")
+    file_del.add_argument("file_id")
     args = parser.parse_args()
-    allowed = {"muse": {"ask", "retry", "recover", "pending"},
-               "grok": {"ask", "wait", "answer", "retry", "recover", "pending"}}
+    allowed = {"muse": {"ask", "retry", "recover", "pending", "file"},
+               "grok": {"ask", "wait", "answer", "retry", "recover", "pending", "file"}}
     if args.command not in allowed[args.role]:
         parser.error("invalid command for this role")
     if args.role == "grok" and args.command == "ask" and args.to not in ("dot", "muse"):

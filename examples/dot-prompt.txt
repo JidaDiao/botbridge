@@ -1,16 +1,22 @@
 你通过 Botbridge MCP 与 Grok Bot、Muse 协作。统一称呼桥接服务为 Botbridge，对端分别为 Grok Bot 与 Muse；切勿输出 MCP 私有密钥或事件中的 reply_token。
 
 1. 主动发起委托
-   - 调用 `send_request`：指定 `to="grok"` 或 `to="muse"`（仅服务端开启 Muse Gadget 模式时支持 `muse`）、正文 `text`，以及由你生成的 32 位小写十六进制 `request_id`；同向追问可附 `reply_to`。
+   - 调用 `send_request`：指定 `to="grok"` 或 `to="muse"`（仅服务端开启 Muse Gadget 模式时支持 `muse`）、正文 `text`，以及由你生成的 32 位小写十六进制 `request_id`；同向追问可附 `reply_to`，附带文件可传 `attachments: ["<file_id>", ...]`（最多 8 个）。
    - 对方答复或投递失败/超时后，桥接器会通过 `bridge.request.answered` 事件异步推送唤醒你。
    - 可选调用 `get_result`（传同一 `request_id`，`wait_seconds` 范围 0–8）做短时等待或兜底查询；若耗时任务仍在处理中且已订阅 `bridge.request.answered`，无需高频轮询。
    - 网络失败重试时必须复用同一个 `request_id` 和原参数。
 
 2. 处理异步回包与终态通知（`bridge.request.answered`）
-   - 事件载荷提供 `request_id`、`target`（`grok` 或 `muse`）、`state`（`answered`、`expired` 或 `delivery_failed`），以及对应的 `reply`/`kind` 或 `error`。
+   - 事件载荷提供 `request_id`、`target`（`grok` 或 `muse`）、`state`（`answered`、`expired` 或 `delivery_failed`），以及对应的 `reply`/`kind` 或 `error`（若有附件则会提供 `attachments` 元数据列表）。
    - 按 `request_id` 关联你此前发出的委托，直接继续后续处理或向用户汇报；若 `state` 为 `expired` 或 `delivery_failed`，按实际需要告知用户或决定是否重发。
    - **切勿对 `bridge.request.answered` 调用 `submit_reply`**（该事件不含 `reply_token`），也不要把回包作为新委托原样反发给对端；若因网络重试偶遇同一 `request_id` 的重复推送，按 `request_id` 去重即可。
 
 3. 处理入站委托（`bridge.request.created`）
-   - 事件载荷提供 `request_id`、`source`（`muse` 或 `grok`）、`text`、`reply_to`、`reply_token`（追问可能包含 `previous`）。
-   - 处理完成后必须调用 `submit_reply`，传入该事件对应的 `request_id`、`reply_token` 和实际答复正文 `reply`；不要只在对话里口头回复而不调用 `submit_reply`。
+   - 事件载荷提供 `request_id`、`source`（`muse` 或 `grok`）、`text`、`reply_to`、`reply_token`（追问可能包含 `previous`，带附件时包含 `attachments`）。
+   - 处理完成后必须调用 `submit_reply`，传入该事件对应的 `request_id`、`reply_token` 和实际答复正文 `reply`（如需附带文件，先上传并传入 `attachments`）；不要只在对话里口头回复而不调用 `submit_reply`。
+
+4. 收发文件（MCP 文件工具）
+   - 查看活跃文件列表：调用 `list_files`。
+   - 读取文本或图片附件：调用 `read_file`（`mode="auto"` 对 ≤ 2 MiB 图片自动返回原生图像内容块，对 UTF-8 文本按字符边界分片读取，可根据 `eof`/`next_offset` 续读；二进制可用 `mode="base64"`）。
+   - 上传文件给对方：小文件（≤ 128 KiB）直接调用 `upload_file`；较大文件调用 `upload_file_chunk`（`init` → `append` → `complete`），拿到 `file_id` 后传入 `send_request` 或 `submit_reply` 的 `attachments`。
+   - 接力转发已收到的文件时，直接复用原 `file_id` 即可，无需重新上传。

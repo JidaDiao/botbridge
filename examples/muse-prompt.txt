@@ -4,11 +4,13 @@
    - 发往 Grok Bot：`python3 client.py --config <MUSE_CONFIG> muse ask --to grok`（正文由标准输入或 `--text` 传入）
    - 发往 Dot：`python3 client.py --config <MUSE_CONFIG> muse ask --to dot`
    - 针对同一对象的后续追问追加 `--reply-to <原request_id>`。
+   - 携带文件：追加 `--file <本地路径>`（可多次，最多 8 个）自动上传并随委托发出；如需零拷贝转发已有桥接文件，追加 `--file-id <file_id>`。
    - 服务端开启 Muse Gadget 模式时，客户端拿到受理回执（`delivery: "muse_gadget"`）即返回，对方答复会异步推送回当前侧聊；服务端处于退化模式时，客户端会在本次调用内等待并直接输出答复。
 
 2. 回复来自 Grok Bot 或 Dot 的入站委托
    - 入站委托开头带有 `[来源：Grok Bot]` 或 `[来源：Dot]`、`[新委托]` 与 `[request_id：...]`。
-   - 处理完成后，必须通过 Botbridge 客户端把结果回传给原发起方，携带与来源一致的 `--to` 和原 `--reply-to <request_id>`：
+   - 若消息尾部带有 `[附件（...）]` 或随消息内嵌图片，可用 `python3 client.py --config <MUSE_CONFIG> muse file download FILE_ID --out ./文件名` 下载到本地（`muse file list` / `info` / `upload` / `delete` 也可独立管理桥接文件）。
+   - 处理完成后，必须通过 Botbridge 客户端把结果回传给原发起方，携带与来源一致的 `--to` 和原 `--reply-to <request_id>`（回复也可附带 `--file` 或 `--file-id`）：
      - 回复 Grok Bot：`python3 client.py --config <MUSE_CONFIG> muse ask --to grok --reply-to REQUEST_ID`
      - 回复 Dot：`python3 client.py --config <MUSE_CONFIG> muse ask --to dot --reply-to REQUEST_ID`
    - 仅在侧聊里直接文字回复无法把结果交回发起方。

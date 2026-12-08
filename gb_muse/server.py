@@ -18,9 +18,17 @@ import sqlite3
 import subprocess
 import threading
 import time
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from .client import APIError, MAX_BODY, config, endpoint, post
+from .files import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    DEFAULT_TTL_SECONDS,
+    STREAM_BLOCK_BYTES,
+    FileStore,
+)
 from .ledger import Ledger, Rejected
 from .presence import Presence
 from .router import Router
@@ -31,7 +39,14 @@ SCRIPT = Path(__file__).with_name("client.py")
 ID = re.compile(r"[0-9a-f]{32}")
 POLL_SECONDS = 12
 MAX_MCP_BATCH = 8
+MAX_MCP_FILE_BODY = 512 * 1024
 ROUTED_RESULT = re.compile(r"/v2/requests/([0-9a-f]{32})(?:\?wait=([0-8]))?")
+FILES_LIST_PATH = re.compile(r"/v2/files(?:\?limit=([1-9][0-9]{0,2}))?")
+FILES_ITEM_PATH = re.compile(r"/v2/files/([0-9a-f]{32})")
+FILES_CONTENT_PATH = re.compile(r"/v2/files/([0-9a-f]{32})/content")
+FILES_UPLOAD_CHUNKS_PATH = re.compile(r"/v2/files/uploads/([0-9a-f]{32})/chunks\?offset=([0-9]{1,12})")
+FILES_UPLOAD_COMPLETE_PATH = re.compile(r"/v2/files/uploads/([0-9a-f]{32})/complete")
+RANGE_HEADER = re.compile(r"bytes=(\d*)-(\d*)")
 FIELDS = {
     ("muse", "submit"): ({"request_id", "text"}, {"reply_to", "wait_id"}),
     ("muse", "watch"): ({"request_id"}, {"wait_id"}),
@@ -74,6 +89,46 @@ def decode_chat_header(value):
         return ""
 
 
+def decode_header_utf8(value):
+    if value is None:
+        return None
+    try:
+        return unquote(value, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise Rejected("invalid_header_encoding", 400) from None
+
+
+def parse_byte_range(header, total_bytes):
+    if not header:
+        return None
+    match = RANGE_HEADER.fullmatch(header.strip())
+    if not match or (not match[1] and not match[2]):
+        raise Rejected("invalid_range", 416)
+    if total_bytes <= 0:
+        raise Rejected("invalid_range", 416)
+    if not match[1]:
+        suffix = int(match[2])
+        if suffix <= 0:
+            raise Rejected("invalid_range", 416)
+        start = max(0, total_bytes - suffix)
+        end = total_bytes - 1
+        return start, end
+    start = int(match[1])
+    end = int(match[2]) if match[2] else total_bytes - 1
+    if start >= total_bytes or end < start:
+        raise Rejected("invalid_range", 416)
+    return start, min(end, total_bytes - 1)
+
+
+def content_disposition_header(filename):
+    ascii_fallback = "".join(
+        ch if 32 <= ord(ch) <= 126 and ch not in ('"', "\\", ";") else "_"
+        for ch in filename
+    ).strip() or "file.bin"
+    encoded = quote(filename, safe="")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
 def valid_text(value):
     return isinstance(value, str) and bool(value.strip()) and len(value.encode("utf-8")) <= 32 * 1024
 
@@ -98,7 +153,8 @@ def validate(body, required, optional):
 
 
 class Bridge:
-    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None, muse=None, grok_cli=None):
+    def __init__(self, cfg, ledger, status=None, *, router=None, dot=None, muse=None,
+                 grok_cli=None, file_store=None):
         self.cfg = cfg
         self.db = ledger
         self.status = status
@@ -112,6 +168,7 @@ class Bridge:
         self.dot = dot
         self.muse = muse
         self.grok_cli = grok_cli
+        self.file_store = file_store
         self.routed_waiters = threading.BoundedSemaphore(12)
 
     def notify(self):
@@ -182,6 +239,9 @@ class Bridge:
         source = self.grok_sources([run["request_id"]]).get(run["request_id"])
         if source:
             payload["first_message"]["source"] = source
+        attachments = self.grok_attachments([run["request_id"]]).get(run["request_id"])
+        if attachments:
+            payload["first_message"]["attachments"] = attachments
         try:
             response = post(self.cfg["webhook_url"], self.cfg["webhook_key"], payload)
         except APIError as exc:
@@ -263,10 +323,14 @@ class Bridge:
     def pull_helper(self, wake, token, owner, body):
         value = self.db.pull(wake, token, owner, body["pull_id"], body["limit"])
         if value["state"] == "ready":
-            sources = self.grok_sources([message["request_id"] for message in value["messages"]])
+            request_ids = [message["request_id"] for message in value["messages"]]
+            sources = self.grok_sources(request_ids)
+            attachments = self.grok_attachments(request_ids)
             for message in value["messages"]:
                 if message["request_id"] in sources:
                     message["source"] = sources[message["request_id"]]
+                if message["request_id"] in attachments:
+                    message["attachments"] = attachments[message["request_id"]]
         if self.presence:
             self.presence.helper(wake, value["state"])
         return value
@@ -277,6 +341,14 @@ class Bridge:
                 return self.router.grok_sources(request_ids)
             except sqlite3.Error:
                 LOG.warning("grok_route_source_unavailable")
+        return {}
+
+    def grok_attachments(self, request_ids):
+        if self.router:
+            try:
+                return self.router.grok_attachments(request_ids)
+            except sqlite3.Error:
+                LOG.warning("grok_route_attachments_unavailable")
         return {}
 
     def auth_muse(self, token, chat):
@@ -302,9 +374,12 @@ class Bridge:
 
     def routed_request(self, source, payload):
         required = {"request_id", "to", "text"}
-        if not required <= payload.keys() <= required | {"reply_to"}:
+        if not required <= payload.keys() <= required | {"reply_to", "attachments"}:
             raise Rejected("invalid_fields", 400)
-        return self.router.submit(source, payload["to"], payload["request_id"], payload["text"], payload.get("reply_to"))
+        return self.router.submit(
+            source, payload["to"], payload["request_id"], payload["text"],
+            payload.get("reply_to"), attachments=payload.get("attachments"),
+        )
 
     def routed_result(self, source, request_id, wait_seconds):
         return self.router.result(source, request_id, wait_seconds)
@@ -318,6 +393,20 @@ class Bridge:
         if self.grok_cli is None:
             return {"enabled": False}
         return self.grok_cli.health()
+
+    def files_health(self):
+        if self.file_store is None:
+            return {"enabled": False}
+        return self.file_store.health()
+
+    def auth_helper_read(self, wake, token):
+        if not identifier(wake) or not isinstance(token, str) or not token:
+            raise Rejected("unauthorized", 401)
+        with self.db.transaction(write=False) as db:
+            row = db.execute("SELECT secret, phase FROM runs WHERE id=?", (wake,)).fetchone()
+        if row is None or row["phase"] == "rejected" or not secrets.compare_digest(row["secret"], token):
+            raise Rejected("unauthorized", 401)
+        return "grok"
 
     def route_worker(self, target):
         MAX_DRAIN = 16
@@ -460,7 +549,7 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
         def log_message(self, *args):
             pass
 
-        def respond(self, status, value):
+        def respond(self, status, value, *, headers=None):
             raw = b"" if value is None else (
                 value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode("utf-8"))
             try:
@@ -471,8 +560,56 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 self.send_header("X-GB-Muse", "1")
                 if status == 405:
                     self.send_header("Allow", "POST")
+                if headers:
+                    for key, val in headers.items():
+                        self.send_header(key, val)
                 self.end_headers()
                 self.wfile.write(raw)
+            except OSError:
+                pass
+
+        def respond_file_stream(self, meta, blob_path):
+            total = meta["size_bytes"]
+            try:
+                byte_range = parse_byte_range(self.headers.get("Range"), total)
+            except Rejected as exc:
+                self.respond(exc.status, {"error": exc.code},
+                             headers={"Content-Range": f"bytes */{total}"})
+                return
+            if byte_range is not None:
+                start, end = byte_range
+                length = end - start + 1
+                status = 206
+            else:
+                start = 0
+                end = total - 1
+                length = total
+                status = 200
+            try:
+                with blob_path.open("rb") as handle:
+                    handle.seek(start)
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Content-Disposition", content_disposition_header(meta["filename"]))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-File-Sha256", meta["sha256"])
+                    self.send_header("X-File-Mime", meta["mime_type"])
+                    self.send_header("Accept-Ranges", "bytes")
+                    if byte_range is not None:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-GB-Muse", "1")
+                    self.end_headers()
+                    remaining = length
+                    while remaining > 0:
+                        chunk = handle.read(min(STREAM_BLOCK_BYTES, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except FileNotFoundError:
+                self.respond(404, {"error": "file_not_found"})
             except OSError:
                 pass
 
@@ -484,13 +621,34 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
             elif bridge.dot and self.path.isascii() and secrets.compare_digest(self.path, bridge.dot.mcp_path):
                 # The MCP endpoint uses JSON HTTP responses and has no SSE stream.
                 self.respond(405, None)
+            elif bridge.file_store and self.path.startswith("/v2/files"):
+                try:
+                    self.file_read_identity()
+                    if self.path == "/v2/files" or FILES_LIST_PATH.fullmatch(self.path):
+                        match = FILES_LIST_PATH.fullmatch(self.path)
+                        limit = int(match[1]) if (match and match[1]) else 20
+                        if not 1 <= limit <= 100:
+                            raise Rejected("invalid_limit", 400)
+                        self.respond(200, {"files": bridge.file_store.list_files(limit=limit)})
+                    elif (match := FILES_CONTENT_PATH.fullmatch(self.path)):
+                        meta, blob_path = bridge.file_store.open_content(match[1])
+                        self.respond_file_stream(meta, blob_path)
+                    elif (match := FILES_ITEM_PATH.fullmatch(self.path)):
+                        self.respond(200, bridge.file_store.get_file(match[1]))
+                    else:
+                        raise Rejected("not_found", 404)
+                except Rejected as exc:
+                    self.respond(exc.status, {"error": exc.code})
+                except sqlite3.Error:
+                    LOG.exception("bridge_storage_error")
+                    self.respond(503, {"error": "storage_unavailable"})
             elif bridge.router and (self.path.startswith("/v2/requests/") or self.path == "/v2/health"):
                 try:
                     source = self.routed_identity()
                     if self.path == "/v2/health":
                         value = {"state": "ready", "queues": bridge.router.health(),
                                  "dot": bridge.dot.health(), "muse_gadget": bridge.muse_health(),
-                                 "grok_cli": bridge.grok_cli_health()}
+                                 "grok_cli": bridge.grok_cli_health(), "files": bridge.files_health()}
                     else:
                         match = ROUTED_RESULT.fullmatch(self.path)
                         if not match:
@@ -523,6 +681,24 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
         def routed_identity(self):
             return bridge.routed_identity(self.bearer(), self.chat_header())
 
+        def file_read_identity(self):
+            token = self.bearer()
+            wake = self.headers.get("X-Bridge-Wake")
+            if wake is not None and self.chat_header() is None:
+                return bridge.auth_helper_read(wake, token)
+            return bridge.routed_identity(token, self.chat_header())
+
+        def binary_content_length(self, max_bytes):
+            if self.headers.get("Transfer-Encoding"):
+                raise Rejected("invalid_size", 413)
+            size = self.headers.get("Content-Length", "")
+            if not size.isascii() or not size.isdecimal() or len(size) > 10:
+                raise Rejected("invalid_size", 413)
+            length = int(size)
+            if length > max_bytes:
+                raise Rejected("file_too_large", 413)
+            return length
+
         def mcp(self, body):
             from .dot_adapter import LEGACY_VERSIONS, MODERN_VERSION
 
@@ -542,19 +718,52 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
         def do_POST(self):
             mcp = bool(bridge.dot and self.path.startswith("/mcp/"))
             routed = bool(bridge.router and self.path == "/v2/requests")
+            files_direct = bool(bridge.file_store and self.path == "/v2/files")
+            files_init = bool(bridge.file_store and self.path == "/v2/files/uploads")
+            files_complete_match = FILES_UPLOAD_COMPLETE_PATH.fullmatch(self.path) if bridge.file_store else None
             try:
                 if mcp:
                     if not self.path.isascii() or not secrets.compare_digest(self.path, bridge.dot.mcp_path):
                         raise Rejected("not_found", 404)
                 else:
                     token = self.bearer()
-                    if routed:
+                    if routed or files_direct or files_init or files_complete_match:
                         source = bridge.routed_identity(token, self.chat_header())
             except Rejected as exc:
                 return self.respond(exc.status, {"error": exc.code})
+            if files_direct:
+                try:
+                    length = self.binary_content_length(bridge.file_store.chunk_size)
+                    ctype = self.headers.get_content_type()
+                    if ctype not in ("application/octet-stream", "text/plain"):
+                        raise Rejected("octet_stream_required", 415)
+                    raw_name = self.headers.get("X-File-Name")
+                    if raw_name is None:
+                        raise Rejected("missing_file_name", 400)
+                    filename = decode_header_utf8(raw_name)
+                    mime_type = self.headers.get("X-File-Mime")
+                    expected_sha = self.headers.get("X-File-Sha256")
+                    upload_id = self.headers.get("X-Upload-Id")
+                    value = bridge.file_store.save_direct(
+                        source, self.rfile, length,
+                        filename=filename, mime_type=mime_type,
+                        expected_sha256=expected_sha, upload_id=upload_id,
+                    )
+                except Rejected as exc:
+                    self.respond(exc.status, {"error": exc.code})
+                except OSError:
+                    self.respond(408, {"error": "request_timeout"})
+                except sqlite3.Error:
+                    LOG.exception("bridge_storage_error")
+                    self.respond(503, {"error": "storage_unavailable"})
+                else:
+                    self.respond(200 if value.get("duplicate") else 201, value)
+                return
+
+            max_body = MAX_MCP_FILE_BODY if (mcp and bridge.file_store is not None) else MAX_BODY
             size = self.headers.get("Content-Length", "")
             if (self.headers.get("Transfer-Encoding") or not size.isascii() or not size.isdecimal()
-                    or len(size) > 7 or not 0 < int(size) <= MAX_BODY):
+                    or len(size) > 7 or not 0 < int(size) <= max_body):
                 return self.respond(413, {"error": "invalid_size"})
             if self.headers.get_content_type() != "application/json":
                 return self.respond(415, {"error": "json_required"})
@@ -567,6 +776,28 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                     value = self.mcp(body)
                 elif routed:
                     value = bridge.routed_request(source, body)
+                elif files_init:
+                    required = {"upload_id", "filename"}
+                    if not required <= body.keys() <= required | {"mime_type", "total_size", "sha256"}:
+                        raise Rejected("invalid_fields", 400)
+                    value = bridge.file_store.init_upload(
+                        source, body["upload_id"],
+                        filename=body["filename"],
+                        mime_type=body.get("mime_type"),
+                        total_size=body.get("total_size"),
+                        expected_sha256=body.get("sha256"),
+                    )
+                    self.respond(201, value)
+                    return
+                elif files_complete_match:
+                    if not body.keys() <= {"sha256"}:
+                        raise Rejected("invalid_fields", 400)
+                    value = bridge.file_store.complete_upload(
+                        source, files_complete_match[1],
+                        expected_sha256=body.get("sha256"),
+                    )
+                    self.respond(200 if value.get("duplicate") else 201, value)
+                    return
                 else:
                     value = bridge.handle(self.path, token, body)
             except Rejected as exc:
@@ -580,6 +811,48 @@ def make_server(bridge, port, listen="127.0.0.1", proxy_peer=None):
                 self.respond(503, {"error": "storage_unavailable"})
             else:
                 self.respond(202 if mcp and value is None else 200, value)
+
+        def do_PUT(self):
+            if not bridge.file_store:
+                return self.respond(404, {"error": "not_found"})
+            match = FILES_UPLOAD_CHUNKS_PATH.fullmatch(self.path)
+            if not match:
+                return self.respond(404, {"error": "not_found"})
+            try:
+                source = self.routed_identity()
+                length = self.binary_content_length(bridge.file_store.chunk_size)
+                if length <= 0:
+                    raise Rejected("invalid_chunk_size", 400)
+                if self.headers.get_content_type() not in ("application/octet-stream", "text/plain"):
+                    raise Rejected("octet_stream_required", 415)
+                offset = int(match[2])
+                value = bridge.file_store.append_chunk(source, match[1], offset, self.rfile, length)
+            except Rejected as exc:
+                self.respond(exc.status, {"error": exc.code})
+            except OSError:
+                self.respond(408, {"error": "request_timeout"})
+            except sqlite3.Error:
+                LOG.exception("bridge_storage_error")
+                self.respond(503, {"error": "storage_unavailable"})
+            else:
+                self.respond(200, value)
+
+        def do_DELETE(self):
+            if not bridge.file_store:
+                return self.respond(404, {"error": "not_found"})
+            match = FILES_ITEM_PATH.fullmatch(self.path)
+            if not match:
+                return self.respond(404, {"error": "not_found"})
+            try:
+                source = self.routed_identity()
+                value = bridge.file_store.delete_file(source, match[1])
+            except Rejected as exc:
+                self.respond(exc.status, {"error": exc.code})
+            except sqlite3.Error:
+                LOG.exception("bridge_storage_error")
+                self.respond(503, {"error": "storage_unavailable"})
+            else:
+                self.respond(200, value)
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -659,11 +932,14 @@ def load(path):
     if muse_gadget is not None:
         from .muse_adapter import valid_session_id
 
-        if not isinstance(muse_gadget, dict) or not muse_gadget.keys() <= {"enabled", "session_id", "socket"}:
+        if not isinstance(muse_gadget, dict) or not muse_gadget.keys() <= {"enabled", "session_id", "socket", "inline_image"}:
             raise ValueError("invalid_muse_gadget")
         enabled = muse_gadget.get("enabled")
         if type(enabled) is not bool:
             raise ValueError("invalid_muse_gadget_enabled")
+        inline_image = muse_gadget.get("inline_image")
+        if inline_image is not None and type(inline_image) is not bool:
+            raise ValueError("invalid_muse_gadget_inline_image")
         gadget_session = muse_gadget.get("session_id")
         if enabled and not valid_session_id(gadget_session):
             raise ValueError("invalid_muse_gadget_session_id")
@@ -693,6 +969,32 @@ def load(path):
             raise ValueError("invalid_grok_cli_command")
         if enabled and "dot_mcp_key" not in cfg:
             raise ValueError("grok_cli_requires_routing")
+    files_cfg = cfg.get("files")
+    if files_cfg is not None:
+        if not isinstance(files_cfg, dict) or not files_cfg.keys() <= {
+            "enabled", "dir", "max_file_bytes", "max_total_bytes", "ttl_seconds", "chunk_size"
+        }:
+            raise ValueError("invalid_files_config")
+        enabled = files_cfg.get("enabled", True)
+        if type(enabled) is not bool:
+            raise ValueError("invalid_files_enabled")
+        if enabled and "dot_mcp_key" not in cfg:
+            raise ValueError("files_requires_routing")
+        files_dir = files_cfg.get("dir")
+        if files_dir is not None and (not isinstance(files_dir, str) or not files_dir.strip()):
+            raise ValueError("invalid_files_dir")
+        max_file_bytes = files_cfg.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES)
+        if type(max_file_bytes) is not int or max_file_bytes < 64 * 1024:
+            raise ValueError("invalid_files_max_file_bytes")
+        max_total_bytes = files_cfg.get("max_total_bytes", DEFAULT_MAX_TOTAL_BYTES)
+        if type(max_total_bytes) is not int or max_total_bytes < max_file_bytes:
+            raise ValueError("invalid_files_max_total_bytes")
+        ttl_seconds = files_cfg.get("ttl_seconds", DEFAULT_TTL_SECONDS)
+        if type(ttl_seconds) not in (int, float) or isinstance(ttl_seconds, bool) or ttl_seconds < 60:
+            raise ValueError("invalid_files_ttl_seconds")
+        chunk_size = files_cfg.get("chunk_size", DEFAULT_CHUNK_SIZE)
+        if type(chunk_size) is not int or not 64 * 1024 <= chunk_size <= 4 * 1024 * 1024:
+            raise ValueError("invalid_files_chunk_size")
     return cfg
 
 
@@ -740,6 +1042,21 @@ def main():
                 raw_command = grok_cli_cfg.get("command")
                 grok_cli_command = raw_command if isinstance(raw_command, str) else DEFAULT_COMMAND
             binding = (cfg["chat"], cfg["bot"], hashlib.sha256(dot_key.encode("ascii")).hexdigest())
+            files_cfg = cfg.get("files") or {}
+            files_enabled = files_cfg.get("enabled", True) is True
+            file_store = None
+            if files_enabled:
+                raw_files_dir = files_cfg.get("dir")
+                file_store = FileStore(
+                    str(args.database) + ".files",
+                    files_dir=Path(raw_files_dir.strip()).expanduser() if isinstance(raw_files_dir, str) else None,
+                    binding=binding,
+                    max_file_bytes=files_cfg.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES),
+                    max_total_bytes=files_cfg.get("max_total_bytes", DEFAULT_MAX_TOTAL_BYTES),
+                    ttl_seconds=files_cfg.get("ttl_seconds", DEFAULT_TTL_SECONDS),
+                    chunk_size=files_cfg.get("chunk_size", DEFAULT_CHUNK_SIZE),
+                )
+            bridge.file_store = file_store
             bridge.router = Router(
                 str(args.database) + ".routes", db, bridge.notify, binding=binding,
                 grok_view=bridge.view, wait_slots=bridge.routed_waiters,
@@ -749,17 +1066,23 @@ def main():
                 grok_cli_enabled=grok_cli_enabled,
                 grok_cli_target=grok_cli_cfg.get("target") if grok_cli_enabled else None,
                 grok_cli_command=grok_cli_command,
+                file_store=file_store,
                 stop=bridge.stop,
                 changed=bridge.changed,
                 wake=bridge.wake_worker,
             )
             deliver = (partial(signed_post, resolve=resolve_openai_callback)
                        if cfg.get("dot_callback_dns") == "cloudflare" else signed_post)
-            bridge.dot = DotAdapter(bridge.router, str(args.database) + ".dot", dot_key, deliver=deliver)
+            bridge.dot = DotAdapter(
+                bridge.router, str(args.database) + ".dot", dot_key,
+                deliver=deliver, file_store=file_store,
+            )
             if muse_enabled:
                 bridge.muse = MuseAdapter(
                     bridge.router, muse_cfg["session_id"],
                     socket_path=muse_socket,
+                    file_store=file_store,
+                    inline_image=muse_cfg.get("inline_image", True),
                 )
             if grok_cli_enabled:
                 bridge.grok_cli = GrokCliAdapter(

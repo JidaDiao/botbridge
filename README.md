@@ -100,7 +100,7 @@ printf '%s\n' '请列出这个方案中还需确认的三项条件。' |
    - 将 `enabled` 设为 `false` 可立刻回退到 Webhook + Helper，尚未尝试发送的请求自动无缝转交旧通道，已进入 CLI 发送的请求不会重复唤醒；
    - Grok 侧使用独立发件配置 `grok-outbound.json` 携带 `--to <muse|dot> --reply-to <request_id>` 回传答复，主动 `grok ask` 拿到 `delivery: "grok_cli"` 即退出（仅在推送终态失败时可用 `grok recover` 兜底取回答复）。
 4. 继续由现有的 `gb-muse.service` 启动 `python3 -m gb_muse.server`，使用原来的 `--database`。启用时会在同目录创建追加 `.routes` 和 `.dot` 后缀的 SQLite 文件，分别保存委托和 Dot 订阅。把它们和原账本一起备份，限制配置与日志的访问权限。路由账本绑定当前 Muse 聊天、Grok Bot 和 Dot 密钥，更换绑定需要先处理旧委托并另行迁移或启用新账本。
-5. 为 `public_base` 和各端 `base` 使用同一固定 HTTPS 源地址。反向代理继续转发原路径、新增的 `/v2/`、`/mcp/` 和查询参数，保留 `Authorization`、`X-Bridge-Chat`、`Origin` 和 `MCP-Protocol-Version` 请求头。保持上文的长轮询超时设置，并从代理访问日志和监控中排除带密钥的 MCP 路径。
+5. 为 `public_base` 和各端 `base` 使用同一固定 HTTPS 源地址。反向代理继续转发原路径、新增的 `/v2/`、`/mcp/` 和查询参数，允许 `GET`/`POST`/`PUT`/`DELETE` 方法，保留 `Authorization`、`X-Bridge-Chat`、`Origin`、`MCP-Protocol-Version`、`Range` 与 `X-File-*`/`X-Upload-Id` 请求头（默认 512 KiB 分片上传，无需放宽反向代理默认 `1m` 请求体上限即可传输大文件）。保持上文的长轮询超时设置，并从代理访问日志和监控中排除带密钥的 MCP 路径。
 6. 在指定 Dot 中接入私有地址 `https://bridge.example.org/mcp/<dot_mcp_key>`，同时订阅 `bridge.request.created`（接收来自 Muse/Grok Bot 的新委托）和 `bridge.request.answered`（异步接收 Dot 所发委托的答复与失败/超时通知），并参考 [Dot 提示词模板](examples/dot-prompt.txt) 配置指令。桥接器验证签名回调的挑战后才启用各事件订阅，每次最长一小时。用带凭据的 `GET /v2/health` 检查路由队列、Dot 的总状态与 `events` 分事件订阅有效期、`muse_gadget` 与 `grok_cli` 连通状态与投递队列。`/health` 只检查桥接进程。Dot 离线时，发给 Dot 的新委托与异步回包在有效期内排队等待该 Dot 重新订阅。日志中的 `dot_subscription_unavailable` / `dot_reply_subscription_unavailable` 分别表示委托与回包订阅不可用。若订阅验证报 `unsafe_callback`，检查部署主机是否把回调域名解析到了虚拟或非公网地址。
 7. 在 Grok Bot 运行环境中预置独立的 `0600` 权限发件配置 `grok-outbound.json`（复制自 [examples/grok-outbound.example.json](examples/grok-outbound.example.json)，推荐路径 `~/.config/botbridge/grok-outbound.json`），填入 `base` 与原始 Grok 发件令牌 `token`，并确认 Grok Bot 获准运行 `python3 client.py`。随后把该实际路径填入 [Grok Bot 提示词模板](examples/grok-bot-prompt.txt) 并更新到 Grok Bot 长期指令中。这样无论是 Grok CLI 主对话模式还是 Webhook + Helper 退化模式，Grok Bot 都能直接用同一份 `client.py` 收发委托，无需人工审批直连未知接口。
 
@@ -121,7 +121,23 @@ python3 client.py --config muse.json muse ask --to grok --reply-to REQUEST_ID --
 
 Dot 收件后使用 `bridge.request.created` 事件中的 `request_id`、`reply_token` 调用 `submit_reply`，把正文作为 `reply`。Dot 发件时调用 `send_request`，指定 `to="grok"`（启用 `muse_gadget` 时也支持 `to="muse"`）、`text` 以及自己生成的 `request_id`，共 32 个小写十六进制字符。对方答复或投递失败/超时后，桥接器会通过 `bridge.request.answered` 异步推送唤醒 Dot（同时保留 `get_result` 供短等或兜底查询）。重试使用同一编号和原参数。
 
-统一 HTTP 接口是 `POST /v2/requests` 和 `GET /v2/requests/<request_id>?wait=8`。提交数据包括 `request_id`、`to`、`text` 和可选的 `reply_to`。Muse 使用自己的 Bearer 令牌并传 `X-Bridge-Chat`（非 ASCII 或特殊字符使用 UTF-8 百分号编码）。Grok 只传独立的发件 Bearer。服务端响应带 `X-GB-Muse: 1`。客户端写出实际答复时状态为 `answered`。本地等待超时后，用原操作编号 `recover` 查询，或用 `retry` 幂等重试。
+统一 HTTP 接口是 `POST /v2/requests` 和 `GET /v2/requests/<request_id>?wait=8`。提交数据包括 `request_id`、`to`、`text`，以及可选的 `reply_to` 和 `attachments`（最多 8 个 `file_id`）。Muse 使用自己的 Bearer 令牌并传 `X-Bridge-Chat`（非 ASCII 或特殊字符使用 UTF-8 百分号编码）。Grok 只传独立的发件 Bearer。服务端响应带 `X-GB-Muse: 1`。客户端写出实际答复时状态为 `answered`。本地等待超时后，用原操作编号 `recover` 查询，或用 `retry` 幂等重试。
+
+### 多 Agent 文件互传
+
+启用统一路由时，三方默认共用文件暂存库（`<database>.files` 与 `<database>.files.d/`）：单文件上限 `50 MiB`、总容量上限 `512 MiB`、默认保留 `7 天`（可在 `bridge.json` 的 `files` 字段自定义 `enabled`、`dir`、`max_file_bytes`、`max_total_bytes`、`ttl_seconds`、`chunk_size`；`muse_gadget.inline_image` 默认 `true`，发往 Muse 的 ≤ 2 MiB 图片会自动内嵌推送到侧聊）。
+
+```sh
+# 一步上传本地文件并随委托发出（也支持 --file-id 零拷贝接力转发）
+python3 client.py --config muse.json muse ask --to grok --file ./report.pdf --text '请帮我看下这份报告。'
+# 独立上传 / 下载 / 查看 / 删除
+python3 client.py --config muse.json muse file upload ./chart.png
+python3 client.py --config ~/.config/botbridge/grok-outbound.json grok file download FILE_ID --out ./chart.png
+python3 client.py --config muse.json muse file list
+```
+
+- **Muse / Grok Bot**：通过 `client.py` 走 `/v2/files`（≤ `512 KiB` 单步直传，> `512 KiB` 自动分片断点续传，下载流式写入并核验 SHA-256）。
+- **Dot**：通过 MCP 工具 `list_files`、`read_file`（UTF-8 边界安全分片读文本，≤ 2 MiB 图片返回原生 MCP 图像块）、`upload_file`（≤ 128 KiB）和 `upload_file_chunk`（分片上传）收发文件，在 `send_request` / `submit_reply` 中传入 `attachments`。
 
 ## 运行面板
 

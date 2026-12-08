@@ -49,7 +49,8 @@ EVENT = re.compile(
     r"muse_delivery_accepted|muse_delivery_failed|muse_outbox_expired|"
     r"muse_gadget_available|muse_gadget_unavailable|"
     r"grok_cli_delivery_accepted|grok_cli_delivery_failed|grok_cli_delivery_uncertain|"
-    r"grok_cli_reconciled|grok_cli_outbox_expired|grok_cli_available|grok_cli_unavailable)\b"
+    r"grok_cli_reconciled|grok_cli_outbox_expired|grok_cli_available|grok_cli_unavailable|"
+    r"file_uploaded|file_deleted|file_expired_cleaned)\b"
 )
 GROK_CLI_PROBE_STALE_SECONDS = 300
 
@@ -489,6 +490,41 @@ def grok_cli_status(routes_path, now, *, service=None):
     }
 
 
+def files_status(database, routes_path, now):
+    files_path = Path(f"{database}.files")
+    try:
+        if not files_path.exists():
+            return None
+        with open_ledger(files_path) as db:
+            db.execute("BEGIN")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "files" not in tables:
+                return None
+            if "file_binding" in tables:
+                fb_row = db.execute("SELECT name FROM file_binding WHERE slot=1").fetchone()
+                file_binding = json.loads(fb_row["name"]) if fb_row else None
+                if routes_path.exists():
+                    with open_ledger(routes_path) as rdb:
+                        rdb.execute("BEGIN")
+                        expected_binding = route_binding(rdb)
+                    if expected_binding is not None and file_binding != expected_binding:
+                        return None
+            row = db.execute(
+                """SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS total_bytes,
+                          sum(CASE WHEN created>=? THEN 1 ELSE 0 END) AS recent_24h
+                   FROM files WHERE state='ready' AND expires_at>?""",
+                (now - 86400, now),
+            ).fetchone()
+        return {
+            "enabled": True,
+            "count": int(row["count"] or 0),
+            "total_bytes": int(row["total_bytes"] or 0),
+            "recent_24h": int(row["recent_24h"] or 0),
+        }
+    except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
+        return None
+
+
 def routing_status(database, now, *, muse_socket=None, service=None):
     database = database.expanduser()
     routes_path = Path(f"{database}.routes")
@@ -508,13 +544,16 @@ def routing_status(database, now, *, muse_socket=None, service=None):
         grok_cli = grok_cli_status(routes_path, now, service=service)
     except (OSError, sqlite3.Error, OverflowError, TypeError, ValueError):
         grok_cli = None
-    if queues is None and dot is None and muse is None and grok_cli is None:
+    files = files_status(database, routes_path, now)
+    if queues is None and dot is None and muse is None and grok_cli is None and files is None:
         return None
     result = {"queues": queues, "dot": dot}
     if muse is not None:
         result["muse_gadget"] = muse
     if grok_cli is not None:
         result["grok_cli"] = grok_cli
+    if files is not None:
+        result["files"] = files
     return result
 
 

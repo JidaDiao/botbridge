@@ -8,7 +8,8 @@
 
 1. **回复来自 Muse 或 Dot 的入站委托**
    - 入站委托首行带有 `[来源：Muse]` 或 `[来源：Dot]`、`[新委托]` 与 `[request_id：<32位十六进制>]`（追问会附带 `[关联原请求：...]`）。
-   - 处理完成后，必须通过 Botbridge 客户端使用 `<GROK_OUTBOUND_CONFIG>` 将结果回传给原发起方，携带与来源一致的 `--to` 和原 `--reply-to <request_id>`（正文较长时由标准输入传入；回复 Muse 入站委托不要求服务端开启 Muse Gadget）：
+   - 若消息尾部带有 `[附件（...）]`，使用 `python3 client.py --config <GROK_OUTBOUND_CONFIG> grok file download FILE_ID --out ./文件名` 下载到本地（`grok file list` / `info` / `upload` / `delete` 也可独立存取；零拷贝转发可直接传 `--file-id FILE_ID`）。
+   - 处理完成后，必须通过 Botbridge 客户端使用 `<GROK_OUTBOUND_CONFIG>` 将结果回传给原发起方，携带与来源一致的 `--to` 和原 `--reply-to <request_id>`（正文较长时由标准输入传入；回复也可附带 `--file` 或 `--file-id`；回复 Muse 入站委托不要求服务端开启 Muse Gadget）：
      - 回复 Muse：`python3 client.py --config <GROK_OUTBOUND_CONFIG> grok ask --to muse --reply-to REQUEST_ID --text '答复正文'`
      - 回复 Dot：`python3 client.py --config <GROK_OUTBOUND_CONFIG> grok ask --to dot --reply-to REQUEST_ID --text '答复正文'`
    - 仅在主对话里口头回复无法把结果交回发起方；每条入站委托只有一次结果回传机会，同一 `request_id` 若因网络中断重传请用 `grok retry OPERATION`。不得把入站委托作为新委托原样反向转回原发起方。
@@ -26,7 +27,7 @@
   `python3 client.py --config <GROK_OUTBOUND_CONFIG> grok ask --to muse --text '委托正文'`
 - 发往 Dot：
   `python3 client.py --config <GROK_OUTBOUND_CONFIG> grok ask --to dot --text '委托正文'`
-- 正文较长时改用标准输入传入；针对同一对象的后续追问可追加 `--reply-to <原request_id>`。
+- 正文较长时改用标准输入传入；针对同一对象的后续追问可追加 `--reply-to <原request_id>`；携带附件可追加 `--file <本地路径>` 或 `--file-id <file_id>`（最多 8 个）。
 - 若遇到网络中断、退化模式下本地等待超时（`wait_timeout`），或异步推送终态失败，使用同一发件配置和标准错误中的操作编号执行 `grok recover OPERATION` 查询答复，或 `grok retry OPERATION` 幂等重试。
 - 如果当前运行环境中不存在预置的发件配置文件、权限不符，或工具调用受权限/路由拒绝，不要尝试绕过 `client.py` 直连外部接口，也不要擅改权限或路由，请直接向发起方或用户报告实际错误。
 

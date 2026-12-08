@@ -16,8 +16,11 @@ CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 MAX_RESPONSE = 64 * 1024
 # Keep serialized single-line JSON safely below asyncio.StreamReader's 64 KiB default line cap.
 MAX_REQUEST_LINE = 63 * 1024
+# musegadget daemon sets MAX_LOCAL_REQUEST = 4 MiB for base64-encoded <= 2 MiB images.
+MAX_IMAGE_REQUEST_LINE = 4 * 1024 * 1024 - 4096
+MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
 TRUNCATION_SUFFIX = "\n\n[正文过长已截断，完整内容请查桥接账本]"
-SEND_TIMEOUT = 65.0
+SEND_TIMEOUT = 90.0
 PROBE_TIMEOUT = 2.0
 PROBE_CACHE_SECONDS = 3.0
 SOURCE_LABELS = {"grok": "Grok Bot", "dot": "Dot"}
@@ -40,31 +43,65 @@ def _clean_error(value, default="muse_gadget_error"):
     return (cleaned or default)[:120]
 
 
-def _message_parts(job):
+def _format_size(size_bytes):
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KiB"
+    return f"{size_bytes / (1024 * 1024):.1f} MiB"
+
+
+def _format_attachments(attachments, *, inline_file_id=None):
+    if not attachments:
+        return ""
+    lines = [f"[附件（{len(attachments)} 个）："]
+    for item in attachments:
+        file_id = item["file_id"]
+        filename = item.get("filename") or "file.bin"
+        mime_type = item.get("mime_type") or "application/octet-stream"
+        size_text = _format_size(int(item.get("size_bytes", 0)))
+        inline_note = "，已随本消息内嵌图片" if inline_file_id and file_id == inline_file_id else ""
+        lines.append(f"- {filename} (file_id: {file_id}, {size_text}, {mime_type}{inline_note})")
+        lines.append(
+            f"  下载：python3 client.py --config <MUSE_CONFIG> muse file download {file_id} --out ./{filename}"
+        )
+    lines.append("]")
+    return "\n".join(lines)
+
+
+def _message_parts(job, *, inline_file_id=None):
     """Split an outbound Muse message into (prefix, body, suffix) for body-only truncation."""
     source = job["source"]
     source_label = SOURCE_LABELS.get(source, source)
     request_id = job["request_id"]
     kind = job["kind"]
     body = job["text"]
+    attachment_block = _format_attachments(job.get("attachments"), inline_file_id=inline_file_id)
     if kind == "request":
         header_lines = [f"[来源：{source_label}] [新委托] [request_id：{request_id}]"]
         if job.get("reply_to"):
             header_lines.append(f"[关联原请求：{job['reply_to']}]")
         prefix = "\n".join(header_lines) + "\n"
-        suffix = (
-            f"\n\n[回传说明：完成后请通过 Botbridge 客户端回复，携带 --to {source} --reply-to {request_id}]"
+        parts = []
+        if attachment_block:
+            parts.append(attachment_block)
+        parts.append(
+            f"[回传说明：完成后请通过 Botbridge 客户端回复，携带 --to {source} --reply-to {request_id}]"
         )
+        suffix = "\n\n" + "\n\n".join(parts)
         return prefix, body, suffix
     if kind == "reply":
         reply_kind = job.get("reply_kind") or "answer"
         label = REPLY_LABELS.get(reply_kind, "答复")
         prefix = f"[来源：{source_label}] [{label}] [request_id：{request_id}]\n"
-        suffix = ""
+        parts = []
+        if attachment_block:
+            parts.append(attachment_block)
         if reply_kind in ("question", "late_question"):
-            suffix = (
-                f"\n\n[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
+            parts.append(
+                f"[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
             )
+        suffix = ("\n\n" + "\n\n".join(parts)) if parts else ""
         return prefix, body, suffix
     reason = job.get("reply_kind") or "failed"
     tag = "投递超时" if reason == "expired" else "投递失败"
@@ -72,9 +109,9 @@ def _message_parts(job):
     return prefix, body, ""
 
 
-def format_message(job):
+def format_message(job, *, inline_file_id=None):
     """Format an outbound Muse message with explicit origin and request ID."""
-    prefix, body, suffix = _message_parts(job)
+    prefix, body, suffix = _message_parts(job, inline_file_id=inline_file_id)
     return prefix + body + suffix
 
 
@@ -103,9 +140,9 @@ def _bound_message(session_id, message):
     return {"session_id": session_id, "message": _truncate_within_limit(session_id, "", message, "")}
 
 
-def _bound_job_message(session_id, job):
+def _bound_job_message(session_id, job, *, inline_file_id=None):
     """Bound an outbound job message by truncating only its body when exceeding MAX_REQUEST_LINE."""
-    prefix, body, suffix = _message_parts(job)
+    prefix, body, suffix = _message_parts(job, inline_file_id=inline_file_id)
     full = prefix + body + suffix
     if len(_encoded_line_bytes(session_id, full)) <= MAX_REQUEST_LINE:
         return full
@@ -130,15 +167,7 @@ def _exchange(socket_path, payload, timeout):
     return reply
 
 
-def send_via_socket(socket_path, session_id, message, *, timeout=SEND_TIMEOUT):
-    """Send one message through musegadget.sock and classify the receipt."""
-    try:
-        reply = _exchange(socket_path, _bound_message(session_id, message), timeout)
-    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
-        return "offline", None, type(exc).__name__
-    except (TimeoutError, OSError, ValueError) as exc:
-        return "retry", None, type(exc).__name__
-
+def _classify_socket_reply(reply, session_id):
     if reply.get("ok") is True:
         body = reply.get("response")
         message_id = None
@@ -163,6 +192,42 @@ def send_via_socket(socket_path, session_id, message, *, timeout=SEND_TIMEOUT):
     return "retry", None, error or "muse_gadget_error"
 
 
+def _send_text_only(socket_path, session_id, message, timeout):
+    try:
+        reply = _exchange(socket_path, _bound_message(session_id, message), timeout)
+    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
+        return "offline", None, type(exc).__name__
+    except (TimeoutError, OSError, ValueError) as exc:
+        return "retry", None, type(exc).__name__
+    return _classify_socket_reply(reply, session_id)
+
+
+def send_via_socket(socket_path, session_id, message, *, image=None, timeout=SEND_TIMEOUT):
+    """Send one message (with optional <=2 MiB image) through musegadget.sock."""
+    if image is not None:
+        bounded = _bound_message(session_id, message)
+        payload = {"session_id": session_id, "message": bounded["message"], "image": image}
+        raw_len = len((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        if raw_len <= MAX_IMAGE_REQUEST_LINE:
+            try:
+                reply = _exchange(socket_path, payload, timeout)
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
+                return "offline", None, type(exc).__name__
+            except TimeoutError:
+                return "retry", None, "TimeoutError"
+            except (OSError, ValueError) as exc:
+                LOG.warning("muse_inline_image_fallback reason=%s", type(exc).__name__)
+                return _send_text_only(socket_path, session_id, message, timeout)
+            outcome, message_id, error = _classify_socket_reply(reply, session_id)
+            if outcome in ("accepted", "offline"):
+                return outcome, message_id, error
+            if outcome == "retry" and isinstance(error, str) and error.startswith("http_"):
+                return outcome, message_id, error
+            LOG.warning("muse_inline_image_fallback reason=%s", error or outcome)
+            return _send_text_only(socket_path, session_id, message, timeout)
+    return _send_text_only(socket_path, session_id, message, timeout)
+
+
 def probe_socket(socket_path=DEFAULT_SOCKET, *, timeout=PROBE_TIMEOUT):
     """Non-invasively check socket reachability and online Muse registration."""
     try:
@@ -177,7 +242,8 @@ def probe_socket(socket_path=DEFAULT_SOCKET, *, timeout=PROBE_TIMEOUT):
 
 class MuseAdapter:
     def __init__(self, router, session_id, *, socket_path=DEFAULT_SOCKET,
-                 deliver=send_via_socket, probe=probe_socket, now=time.time):
+                 deliver=send_via_socket, probe=probe_socket, file_store=None,
+                 inline_image=True, now=time.time):
         if not valid_session_id(session_id):
             raise ValueError("invalid_muse_session_id")
         self.router = router
@@ -185,6 +251,8 @@ class MuseAdapter:
         self.socket_path = Path(socket_path)
         self.deliver = deliver
         self.probe = probe
+        self.file_store = file_store
+        self.inline_image = bool(inline_image)
         self.now = now
         self.dispatch_lock = threading.Lock()
         self._probe_lock = threading.Lock()
@@ -262,14 +330,40 @@ class MuseAdapter:
         finally:
             self.dispatch_lock.release()
 
+    def _select_inline_image(self, job):
+        if not (self.inline_image and self.file_store is not None):
+            return None, None
+        attachments = job.get("attachments")
+        if not isinstance(attachments, list):
+            return None, None
+        for item in attachments:
+            if not isinstance(item, dict) or not item.get("is_image"):
+                continue
+            size_bytes = item.get("size_bytes", 0)
+            if not (0 < size_bytes <= MAX_INLINE_IMAGE_BYTES):
+                continue
+            file_id = item.get("file_id")
+            if not isinstance(file_id, str):
+                continue
+            image = self.file_store.read_inline_image(file_id)
+            if image is not None:
+                return file_id, image
+        return None, None
+
     def dispatch_one(self):
         if self.now() < self._offline_until:
             return False
         job = self.router.claim_muse(session_id=self.session_id)
         if job is None:
             return False
-        text = _bound_job_message(self.session_id, job)
-        outcome, message_id, error = self.deliver(self.socket_path, self.session_id, text)
+        inline_file_id, image = self._select_inline_image(job)
+        text = _bound_job_message(self.session_id, job, inline_file_id=inline_file_id)
+        if image is not None:
+            outcome, message_id, error = self.deliver(
+                self.socket_path, self.session_id, text, image=image
+            )
+        else:
+            outcome, message_id, error = self.deliver(self.socket_path, self.session_id, text)
         if outcome == "offline":
             self._offline_streak += 1
             delay = min(15, 2 ** min(self._offline_streak, 4))

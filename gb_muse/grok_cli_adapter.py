@@ -237,30 +237,61 @@ def header_line(job):
     return f"[来源：{source_label}] [{tag}] [request_id：{request_id}]"
 
 
+def _format_size(size_bytes):
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KiB"
+    return f"{size_bytes / (1024 * 1024):.1f} MiB"
+
+
+def _format_attachments(attachments):
+    if not attachments:
+        return ""
+    lines = [f"[附件（{len(attachments)} 个）："]
+    for item in attachments:
+        file_id = item["file_id"]
+        filename = item.get("filename") or "file.bin"
+        mime_type = item.get("mime_type") or "application/octet-stream"
+        size_text = _format_size(int(item.get("size_bytes", 0)))
+        lines.append(f"- {filename} (file_id: {file_id}, {size_text}, {mime_type})")
+        lines.append(
+            f"  下载：python3 client.py --config <GROK_OUTBOUND_CONFIG> grok file download {file_id} --out ./{filename}"
+        )
+    lines.append("]")
+    return "\n".join(lines)
+
+
 def _message_parts(job):
     """Split an outbound Grok Bot message into (prefix, body, suffix) so truncation only trims body."""
     header = header_line(job)
     source = job["source"]
     request_id = job["request_id"]
     kind = job["kind"]
+    attachment_block = _format_attachments(job.get("attachments"))
     if kind == "request":
         lines = [header]
         if job.get("reply_to"):
             lines.append(f"[关联原请求：{job['reply_to']}]")
         prefix = "\n".join(lines) + "\n"
-        suffix = (
-            f"\n\n[回传说明：完成后请通过 Botbridge 客户端（client.py）使用 grok-outbound.json 回复，"
+        parts = []
+        if attachment_block:
+            parts.append(attachment_block)
+        parts.append(
+            f"[回传说明：完成后请通过 Botbridge 客户端（client.py）使用 grok-outbound.json 回复，"
             f"携带 --to {source} --reply-to {request_id}]"
         )
+        suffix = "\n\n" + "\n\n".join(parts)
         return prefix, job["text"], suffix
     if kind == "reply":
         reply_kind = job.get("reply_kind") or "answer"
         prefix = f"{header}\n"
-        suffix = (
-            f"\n\n[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]"
-            if reply_kind in ("question", "late_question")
-            else ""
-        )
+        parts = []
+        if attachment_block:
+            parts.append(attachment_block)
+        if reply_kind in ("question", "late_question"):
+            parts.append(f"[补充说明：如需继续补充或追问，可携带 --to {source} --reply-to {request_id}]")
+        suffix = ("\n\n" + "\n\n".join(parts)) if parts else ""
         return prefix, job["text"], suffix
     return f"{header}\n", job["text"], ""
 

@@ -45,7 +45,9 @@ CREATE TABLE IF NOT EXISTS route_requests (
     grok_push INTEGER NOT NULL DEFAULT 0, grok_reply_queued INTEGER NOT NULL DEFAULT 0,
     grok_cli_delivery INTEGER NOT NULL DEFAULT 0, grok_target TEXT,
     dot_reply_queued INTEGER NOT NULL DEFAULT 0,
-    dot_inflight_until REAL
+    dot_inflight_until REAL,
+    attachments TEXT,
+    reply_attachments TEXT
 );
 CREATE INDEX IF NOT EXISTS route_queue ON route_requests (target, state, created);
 CREATE TABLE IF NOT EXISTS dot_outbox (
@@ -64,7 +66,8 @@ CREATE TABLE IF NOT EXISTS dot_outbox (
     created REAL NOT NULL,
     next_attempt REAL NOT NULL,
     deadline REAL NOT NULL,
-    delivered_at REAL
+    delivered_at REAL,
+    attachments TEXT
 );
 CREATE INDEX IF NOT EXISTS dot_outbox_queue ON dot_outbox (delivery_state, next_attempt, created);
 CREATE TABLE IF NOT EXISTS muse_outbox (
@@ -88,6 +91,7 @@ CREATE TABLE IF NOT EXISTS muse_outbox (
     delivered_at REAL,
     muse_message_id TEXT,
     last_error TEXT,
+    attachments TEXT,
     UNIQUE(kind, request_id)
 );
 CREATE INDEX IF NOT EXISTS muse_outbox_queue ON muse_outbox (state, next_attempt, created);
@@ -119,6 +123,7 @@ CREATE TABLE IF NOT EXISTS grok_outbox (
     delivered_at REAL,
     grok_message_id TEXT,
     last_error TEXT,
+    attachments TEXT,
     UNIQUE(kind, request_id)
 );
 CREATE INDEX IF NOT EXISTS grok_outbox_queue ON grok_outbox (state, next_attempt, created);
@@ -159,12 +164,42 @@ def valid_text(value):
         return False
 
 
+def normalize_attachments(value):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise Rejected("invalid_attachments", 400)
+    if not value:
+        return None
+    if len(value) > 8:
+        raise Rejected("invalid_attachments", 400)
+    deduped = []
+    seen = set()
+    for item in value:
+        if not identifier(item):
+            raise Rejected("invalid_attachments", 400)
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
+def _decode_attachments_json(raw):
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, list) and parsed else None
+
+
 class Router:
     def __init__(self, database, grok_ledger, notify, *, now=time.time, binding=None,
                  grok_view=None, delivery_seconds=600, reply_seconds=600, queue_limit=64,
                  wait_slots=None, muse_enabled=False, muse_session_id=None, muse_socket=None,
                  grok_cli_enabled=False, grok_cli_target=None, grok_cli_command=None,
-                 stop=None, changed=None, wake=None):
+                 file_store=None, stop=None, changed=None, wake=None):
         self.database = database
         self.grok = grok_ledger
         self.grok_view = grok_view or (lambda request_id: self.grok.view(request_id, status={}))
@@ -177,6 +212,7 @@ class Router:
         self.reply_seconds = reply_seconds
         self.queue_limit = queue_limit
         self.wait_slots = wait_slots
+        self.file_store = file_store
         self.muse_enabled = bool(muse_enabled)
         self.muse_session_id = muse_session_id if self.muse_enabled else None
         self.muse_socket = str(muse_socket) if (self.muse_enabled and muse_socket is not None) else None
@@ -221,6 +257,10 @@ class Router:
                       AND state IN ('handoff','forwarded','answered','expired','delivery_failed')""")
             if "dot_inflight_until" not in columns:
                 db.execute("ALTER TABLE route_requests ADD COLUMN dot_inflight_until REAL")
+            if "attachments" not in columns:
+                db.execute("ALTER TABLE route_requests ADD COLUMN attachments TEXT")
+            if "reply_attachments" not in columns:
+                db.execute("ALTER TABLE route_requests ADD COLUMN reply_attachments TEXT")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS route_reply_request_id
                 ON route_requests (reply_request_id) WHERE reply_request_id IS NOT NULL""")
             outbox_columns = {row[1] for row in db.execute("PRAGMA table_info(muse_outbox)")}
@@ -230,6 +270,11 @@ class Router:
                 db.execute("ALTER TABLE muse_outbox ADD COLUMN session_id TEXT")
             if "offline_attempts" not in outbox_columns:
                 db.execute("ALTER TABLE muse_outbox ADD COLUMN offline_attempts INTEGER NOT NULL DEFAULT 0")
+            if "attachments" not in outbox_columns:
+                db.execute("ALTER TABLE muse_outbox ADD COLUMN attachments TEXT")
+            dot_outbox_columns = {row[1] for row in db.execute("PRAGMA table_info(dot_outbox)")}
+            if "attachments" not in dot_outbox_columns:
+                db.execute("ALTER TABLE dot_outbox ADD COLUMN attachments TEXT")
             status_columns = {row[1] for row in db.execute("PRAGMA table_info(muse_status)")}
             if "enabled" not in status_columns:
                 db.execute("ALTER TABLE muse_status ADD COLUMN enabled INTEGER")
@@ -242,6 +287,8 @@ class Router:
                 db.execute("ALTER TABLE grok_outbox ADD COLUMN reconcile_attempts INTEGER NOT NULL DEFAULT 0")
             if "offline_attempts" not in grok_outbox_columns:
                 db.execute("ALTER TABLE grok_outbox ADD COLUMN offline_attempts INTEGER NOT NULL DEFAULT 0")
+            if "attachments" not in grok_outbox_columns:
+                db.execute("ALTER TABLE grok_outbox ADD COLUMN attachments TEXT")
             grok_status_columns = {row[1] for row in db.execute("PRAGMA table_info(grok_cli_status)")}
             for col_name, col_type in (
                 ("enabled", "INTEGER"),
@@ -428,23 +475,24 @@ class Router:
             self.notify()
 
     def _queue_muse_outbox(self, db, *, kind, request_id, source, text, now, deadline,
-                           reply_kind=None, reply_to=None, grok_id=None, grok_result_id=None):
+                           reply_kind=None, reply_to=None, grok_id=None, grok_result_id=None,
+                           attachments=None):
         db.execute("""INSERT OR IGNORE INTO muse_outbox
             (id, kind, request_id, source, reply_kind, text, reply_to, grok_id, grok_result_id,
-             session_id, created, next_attempt, deadline)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+             session_id, created, next_attempt, deadline, attachments)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             secrets.token_hex(16), kind, request_id, source, reply_kind, text, reply_to,
-            grok_id, grok_result_id, self.muse_session_id, now, now, deadline,
+            grok_id, grok_result_id, self.muse_session_id, now, now, deadline, attachments,
         ))
 
     def _queue_grok_outbox(self, db, *, kind, request_id, source, text, now, deadline,
-                           reply_kind=None, reply_to=None):
+                           reply_kind=None, reply_to=None, attachments=None):
         db.execute("""INSERT OR IGNORE INTO grok_outbox
             (id, kind, request_id, source, reply_kind, text, reply_to, target,
-             created, next_attempt, deadline)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
+             created, next_attempt, deadline, attachments)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
             secrets.token_hex(16), kind, request_id, source, reply_kind, text, reply_to,
-            self.grok_cli_target, now, now, deadline,
+            self.grok_cli_target, now, now, deadline, attachments,
         ))
 
     def _reply_deadline(self, now):
@@ -464,16 +512,18 @@ class Router:
         return cleaned[:120] if cleaned else None
 
     def _queue_dot_outbox(self, db, *, request_id, target, state, now, reply=None,
-                          reply_kind=None, error=None, grok_id=None, grok_result_id=None):
+                          reply_kind=None, error=None, grok_id=None, grok_result_id=None,
+                          attachments=None):
         db.execute("""INSERT OR IGNORE INTO dot_outbox
             (id, request_id, target, state, reply, reply_kind, error,
-             grok_id, grok_result_id, created, next_attempt, deadline)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+             grok_id, grok_result_id, created, next_attempt, deadline, attachments)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             secrets.token_hex(16), request_id, target, state,
             reply if state == "answered" else None,
             (reply_kind or "answer") if state == "answered" else None,
             self._clean_dot_error(error) if state != "answered" else None,
             grok_id, grok_result_id, now, now, self._dot_reply_deadline(now),
+            attachments if state == "answered" else None,
         ))
 
     def _notify_dot_failure(self, db, *, request_id, source, target, state, error, now):
@@ -513,11 +563,48 @@ class Router:
             SET delivery_state='queued'
             WHERE delivery_state='sending' AND next_attempt<=?""", (now,))
 
-    def _answer_inbound_muse(self, db, parent, target, request_id, text, now):
+    def _resolve_attachments(self, attachments):
+        normalized = normalize_attachments(attachments)
+        if normalized is None:
+            return None, None
+        if self.file_store is None:
+            raise Rejected("files_disabled", 403)
+        metas = self.file_store.describe_files(normalized)
+        return normalized, json.dumps(metas, ensure_ascii=False)
+
+    def _hydrate_attachments(self, raw_ids):
+        file_ids = _decode_attachments_json(raw_ids)
+        if not file_ids or self.file_store is None:
+            return None
+        try:
+            return self.file_store.describe_files(file_ids)
+        except Rejected:
+            # If files expired after delivery, omit or return None gracefully without failing read.
+            result = []
+            for file_id in file_ids:
+                try:
+                    meta = self.file_store.get_file(file_id)
+                except Rejected:
+                    continue
+                result.append({
+                    "file_id": meta["file_id"],
+                    "filename": meta["filename"],
+                    "mime_type": meta["mime_type"],
+                    "size_bytes": meta["size_bytes"],
+                    "sha256": meta["sha256"],
+                    "is_text": meta["is_text"],
+                    "is_image": meta["is_image"],
+                })
+            return result or None
+
+    def _answer_inbound_muse(self, db, parent, target, request_id, text, now, *,
+                             attachments_ids=None, attachments_meta_json=None):
         if parent["source"] != target:
             raise Rejected("reply_target_mismatch", 409)
+        attachments_json = json.dumps(attachments_ids, ensure_ascii=False) if attachments_ids else None
         if parent["state"] == "answered":
-            if parent["reply_request_id"] == request_id and parent["reply"] == text:
+            if (parent["reply_request_id"] == request_id and parent["reply"] == text
+                    and parent["reply_attachments"] == attachments_json):
                 return {"request_id": request_id, "reply_to": parent["id"],
                         "state": "reply_saved", "duplicate": True}
             raise Rejected("reply_already_saved", 409)
@@ -531,10 +618,11 @@ class Router:
             updated = db.execute("""
                 UPDATE route_requests
                 SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    reply_attachments=?,
                     grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END,
                     dot_reply_queued=CASE WHEN ? THEN 1 ELSE dot_reply_queued END
                 WHERE id=? AND state='delivered'
-            """, (text, request_id, 1 if push_to_grok else 0, 1 if push_to_dot else 0, parent["id"]))
+            """, (text, request_id, attachments_json, 1 if push_to_grok else 0, 1 if push_to_dot else 0, parent["id"]))
         elif parent["state"] == "queued":
             if not parent["attempts"]:
                 raise Rejected("request_not_delivered", 409)
@@ -548,10 +636,11 @@ class Router:
             updated = db.execute("""
                 UPDATE route_requests
                 SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    reply_attachments=?,
                     grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END,
                     dot_reply_queued=CASE WHEN ? THEN 1 ELSE dot_reply_queued END
                 WHERE id=? AND state='queued'
-            """, (text, request_id, 1 if push_to_grok else 0, 1 if push_to_dot else 0, parent["id"]))
+            """, (text, request_id, attachments_json, 1 if push_to_grok else 0, 1 if push_to_dot else 0, parent["id"]))
         else:
             raise Rejected("request_closed", 409)
         if not updated.rowcount:
@@ -560,11 +649,13 @@ class Router:
             self._queue_grok_outbox(
                 db, kind="reply", request_id=parent["id"], source="muse",
                 reply_kind="answer", text=text, now=now, deadline=self._grok_reply_deadline(now),
+                attachments=attachments_meta_json,
             )
         if push_to_dot:
             self._queue_dot_outbox(
                 db, request_id=parent["id"], target="muse", state="answered",
                 reply=text, reply_kind="answer", now=now,
+                attachments=attachments_meta_json,
             )
         # If Muse already received and answered the inbound request before outbox
         # confirmation was persisted, do not redeliver the request prompt.
@@ -576,11 +667,14 @@ class Router:
         return {"request_id": request_id, "reply_to": parent["id"],
                 "state": "reply_saved", "duplicate": False}
 
-    def _answer_inbound_grok(self, db, parent, target, request_id, text, now):
+    def _answer_inbound_grok(self, db, parent, target, request_id, text, now, *,
+                             attachments_ids=None, attachments_meta_json=None):
         if parent["source"] != target:
             raise Rejected("reply_target_mismatch", 409)
+        attachments_json = json.dumps(attachments_ids, ensure_ascii=False) if attachments_ids else None
         if parent["state"] == "answered":
-            if parent["reply_request_id"] == request_id and parent["reply"] == text:
+            if (parent["reply_request_id"] == request_id and parent["reply"] == text
+                    and parent["reply_attachments"] == attachments_json):
                 return {"request_id": request_id, "reply_to": parent["id"],
                         "state": "reply_saved", "duplicate": True}
             raise Rejected("reply_already_saved", 409)
@@ -593,10 +687,11 @@ class Router:
             updated = db.execute("""
                 UPDATE route_requests
                 SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    reply_attachments=?,
                     muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END,
                     dot_reply_queued=CASE WHEN ? THEN 1 ELSE dot_reply_queued END
                 WHERE id=? AND state='delivered'
-            """, (text, request_id, 1 if push_to_muse else 0, 1 if push_to_dot else 0, parent["id"]))
+            """, (text, request_id, attachments_json, 1 if push_to_muse else 0, 1 if push_to_dot else 0, parent["id"]))
         elif parent["state"] == "queued":
             if not parent["attempts"]:
                 raise Rejected("request_not_delivered", 409)
@@ -611,10 +706,11 @@ class Router:
             updated = db.execute("""
                 UPDATE route_requests
                 SET state='answered', reply=?, kind='answer', error=NULL, reply_request_id=?,
+                    reply_attachments=?,
                     muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END,
                     dot_reply_queued=CASE WHEN ? THEN 1 ELSE dot_reply_queued END
                 WHERE id=? AND state='queued'
-            """, (text, request_id, 1 if push_to_muse else 0, 1 if push_to_dot else 0, parent["id"]))
+            """, (text, request_id, attachments_json, 1 if push_to_muse else 0, 1 if push_to_dot else 0, parent["id"]))
         else:
             raise Rejected("request_closed", 409)
         if not updated.rowcount:
@@ -623,11 +719,13 @@ class Router:
             self._queue_muse_outbox(
                 db, kind="reply", request_id=parent["id"], source="grok",
                 reply_kind="answer", text=text, now=now, deadline=self._reply_deadline(now),
+                attachments=attachments_meta_json,
             )
         if push_to_dot:
             self._queue_dot_outbox(
                 db, request_id=parent["id"], target="grok", state="answered",
                 reply=text, reply_kind="answer", now=now,
+                attachments=attachments_meta_json,
             )
         # If Grok already received and replied before outbox confirmation or thread
         # reconciliation completed, converge the outbox row to delivered.
@@ -639,9 +737,11 @@ class Router:
         return {"request_id": request_id, "reply_to": parent["id"],
                 "state": "reply_saved", "duplicate": False}
 
-    def submit(self, source, target, request_id, text, reply_to=None):
+    def submit(self, source, target, request_id, text, reply_to=None, attachments=None):
         if not identifier(request_id) or not valid_text(text) or (reply_to is not None and not identifier(reply_to)):
             raise Rejected("invalid_request", 400)
+        attachments_ids, attachments_meta_json = self._resolve_attachments(attachments)
+        attachments_json = json.dumps(attachments_ids, ensure_ascii=False) if attachments_ids else None
         now = self.now()
         muse_push = 0
         grok_push = 0
@@ -655,7 +755,10 @@ class Router:
                 if parent is not None and parent["target"] == "muse":
                     if not isinstance(target, str) or target not in ROUTES.get(source, set()):
                         raise Rejected("route_not_allowed", 403)
-                    saved_reply = self._answer_inbound_muse(db, parent, target, request_id, text, now)
+                    saved_reply = self._answer_inbound_muse(
+                        db, parent, target, request_id, text, now,
+                        attachments_ids=attachments_ids, attachments_meta_json=attachments_meta_json,
+                    )
                     if not saved_reply.get("duplicate"):
                         if self._can_push_grok(parent):
                             wake_targets.append("grok_cli")
@@ -668,7 +771,10 @@ class Router:
                     # (Muse is waiting synchronously in degraded mode).
                     if not isinstance(target, str) or target not in ROUTES.get(source, set()):
                         raise Rejected("route_not_allowed", 403)
-                    saved_reply = self._answer_inbound_grok(db, parent, target, request_id, text, now)
+                    saved_reply = self._answer_inbound_grok(
+                        db, parent, target, request_id, text, now,
+                        attachments_ids=attachments_ids, attachments_meta_json=attachments_meta_json,
+                    )
                     if not saved_reply.get("duplicate"):
                         if self.muse_enabled and parent["source"] == "muse" and parent["muse_push"]:
                             wake_targets.append("muse")
@@ -681,7 +787,9 @@ class Router:
                     raise Rejected("request_id_conflict")
                 row = db.execute("SELECT * FROM route_requests WHERE id=?", (request_id,)).fetchone()
                 if row:
-                    if (row["source"], row["target"], row["text"], row["reply_to"]) != (source, target, text, reply_to):
+                    if (row["source"], row["target"], row["text"], row["reply_to"], row["attachments"]) != (
+                        source, target, text, reply_to, attachments_json
+                    ):
                         raise Rejected("request_id_conflict")
                 else:
                     if reply_to and not db.execute(
@@ -705,23 +813,25 @@ class Router:
                     grok_target = self.grok_cli_target if grok_push else None
                     db.execute("""INSERT INTO route_requests
                         (id,source,target,text,reply_to,grok_id,reply_token,created,next_attempt,deadline,
-                         muse_push,grok_push,grok_cli_delivery,grok_target)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                         muse_push,grok_push,grok_cli_delivery,grok_target,attachments)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                         request_id, source, target, text, reply_to,
                         secrets.token_hex(16) if (target == "grok" and not grok_cli_delivery) else None,
                         secrets.token_hex(16) if target == "dot" else None,
                         now, now, now + self.delivery_seconds,
-                        muse_push, grok_push, grok_cli_delivery, grok_target,
+                        muse_push, grok_push, grok_cli_delivery, grok_target, attachments_json,
                     ))
                     if target == "muse":
                         self._queue_muse_outbox(
                             db, kind="request", request_id=request_id, source=source,
                             text=text, reply_to=reply_to, now=now, deadline=now + self.delivery_seconds,
+                            attachments=attachments_meta_json,
                         )
                     elif grok_cli_delivery:
                         self._queue_grok_outbox(
                             db, kind="request", request_id=request_id, source=source,
                             text=text, reply_to=reply_to, now=now, deadline=now + self.delivery_seconds,
+                            attachments=attachments_meta_json,
                         )
         if saved_reply is not None:
             if wake_targets:
@@ -860,6 +970,9 @@ class Router:
             return {**result, "state": "delivery_failed", "error": phase}
         if state == "answered":
             result.update(reply=row["reply"], kind=row["kind"])
+            reply_attachments = self._hydrate_attachments(row["reply_attachments"]) if "reply_attachments" in row.keys() else None
+            if reply_attachments:
+                result["attachments"] = reply_attachments
         elif state in PENDING and row["deadline"] <= observed_at and not (
             state == "delivered" and (
                 row["target"] == "muse" or row["grok_cli_delivery"]
@@ -1115,6 +1228,11 @@ class Router:
             LOG.warning("grok_cli_outbox_expired count=%s", expired_grok_outbox)
         if expired_dot_outbox:
             LOG.warning("dot_outbox_expired count=%s", expired_dot_outbox)
+        if self.file_store is not None:
+            try:
+                self.file_store.cleanup_expired()
+            except Exception:
+                LOG.warning("file_cleanup_failed")
         if wake_targets:
             for wake_target in sorted(wake_targets):
                 self._wake(wake_target)
@@ -1131,7 +1249,7 @@ class Router:
                 return None
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT id AS request_id, source,text,reply_to,reply_token,attempts,created,dot_context
+            row = db.execute("""SELECT id AS request_id, source,text,reply_to,reply_token,attempts,created,dot_context,attachments
                 FROM route_requests WHERE target='dot' AND state='queued' AND deadline>?
                 AND next_attempt<=? ORDER BY created,rowid LIMIT 1""", (now, now)).fetchone()
             if row is None:
@@ -1142,6 +1260,10 @@ class Router:
             db.execute("UPDATE route_requests SET attempts=?,next_attempt=?,dot_inflight_until=? WHERE id=?",
                        (attempts, lease_until, lease_until, row["request_id"]))
             job = {**dict(row), "attempts": attempts}
+            raw_attachments = job.pop("attachments", None)
+            hydrated = self._hydrate_attachments(raw_attachments)
+            if hydrated:
+                job["attachments"] = hydrated
             context = job.pop("dot_context")
             if row["reply_to"]:
                 if context is None:
@@ -1226,9 +1348,11 @@ class Router:
             self.notify()
         LOG.info("dot_delivery request=%s outcome=%s", request_id, outcome)
 
-    def answer_dot(self, request_id, reply_token, reply):
+    def answer_dot(self, request_id, reply_token, reply, attachments=None):
         if not identifier(request_id) or not identifier(reply_token) or not valid_text(reply):
             raise Rejected("invalid_reply", 400)
+        attachments_ids, attachments_meta_json = self._resolve_attachments(attachments)
+        attachments_json = json.dumps(attachments_ids, ensure_ascii=False) if attachments_ids else None
         wake_targets = []
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -1236,7 +1360,7 @@ class Router:
             if not row or not row["attempts"] or not secrets.compare_digest(row["reply_token"], reply_token):
                 raise Rejected("invalid_reply_authorization", 403)
             duplicate = row["state"] == "answered"
-            if duplicate and row["reply"] != reply:
+            if duplicate and (row["reply"] != reply or row["reply_attachments"] != attachments_json):
                 raise Rejected("reply_already_saved")
             if not duplicate:
                 now = self.now()
@@ -1253,29 +1377,33 @@ class Router:
                 if on_time:
                     updated = db.execute("""
                         UPDATE route_requests SET state='answered',reply=?,kind='answer',error=NULL,
+                               reply_attachments=?,
                                muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END,
                                grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END
                         WHERE id=? AND state IN ('queued','delivered') AND deadline>?
-                    """, (reply, 1 if push_to_muse else 0, 1 if push_to_grok else 0, request_id, now))
+                    """, (reply, attachments_json, 1 if push_to_muse else 0, 1 if push_to_grok else 0, request_id, now))
                 else:
                     updated = db.execute("""
                         UPDATE route_requests SET state='answered',reply=?,kind='answer',error=NULL,
+                               reply_attachments=?,
                                muse_reply_queued=CASE WHEN ? THEN 1 ELSE muse_reply_queued END,
                                grok_reply_queued=CASE WHEN ? THEN 1 ELSE grok_reply_queued END
                         WHERE id=? AND state IN ('delivered','expired') AND reply IS NULL
-                    """, (reply, 1 if push_to_muse else 0, 1 if push_to_grok else 0, request_id))
+                    """, (reply, attachments_json, 1 if push_to_muse else 0, 1 if push_to_grok else 0, request_id))
                 if not updated.rowcount:
                     raise Rejected("request_closed")
                 if push_to_muse:
                     self._queue_muse_outbox(
                         db, kind="reply", request_id=request_id, source="dot",
                         reply_kind="answer", text=reply, now=now, deadline=self._reply_deadline(now),
+                        attachments=attachments_meta_json,
                     )
                     wake_targets.append("muse")
                 if push_to_grok:
                     self._queue_grok_outbox(
                         db, kind="reply", request_id=request_id, source="dot",
                         reply_kind="answer", text=reply, now=now, deadline=self._grok_reply_deadline(now),
+                        attachments=attachments_meta_json,
                     )
                     wake_targets.append("grok_cli")
         if wake_targets:
@@ -1299,7 +1427,7 @@ class Router:
             db.execute("BEGIN IMMEDIATE")
             self._recover_expired_dot_reply_sending(db, now)
             row = db.execute("""SELECT id, request_id, target, state, reply, reply_kind, error,
-                    attempts, created
+                    attempts, created, attachments
                 FROM dot_outbox
                 WHERE delivery_state='queued' AND deadline>? AND next_attempt<=?
                 ORDER BY created, rowid LIMIT 1""", (now, now)).fetchone()
@@ -1308,7 +1436,11 @@ class Router:
             attempts = row["attempts"] + 1
             db.execute("UPDATE dot_outbox SET delivery_state='sending', attempts=?, next_attempt=? WHERE id=?",
                        (attempts, now + DOT_REPLY_LEASE_SECONDS, row["id"]))
-            return {**dict(row), "delivery_state": "sending", "attempts": attempts}
+            job = {**dict(row), "delivery_state": "sending", "attempts": attempts}
+            parsed_attachments = _decode_attachments_json(job.pop("attachments", None))
+            if parsed_attachments:
+                job["attachments"] = parsed_attachments
+            return job
 
     def dot_reply_delivery(self, request_id, outcome):
         ack_target = None
@@ -1614,7 +1746,11 @@ class Router:
                        (attempts, now + MUSE_CLAIM_LEASE_SECONDS, row["id"]))
             if row["kind"] == "request":
                 db.execute("UPDATE route_requests SET attempts=attempts+1 WHERE id=?", (row["request_id"],))
-            return {**dict(row), "state": "sending", "attempts": attempts}
+            job = {**dict(row), "state": "sending", "attempts": attempts}
+            parsed_attachments = _decode_attachments_json(job.pop("attachments", None))
+            if parsed_attachments:
+                job["attachments"] = parsed_attachments
+            return job
 
     @staticmethod
     def _record_muse_error(db, error, now):
@@ -1844,7 +1980,11 @@ class Router:
                        (attempts, now + GROK_CLAIM_LEASE_SECONDS, row["id"]))
             if row["kind"] == "request":
                 db.execute("UPDATE route_requests SET attempts=attempts+1 WHERE id=?", (row["request_id"],))
-            return {**dict(row), "state": "sending", "attempts": attempts}
+            job = {**dict(row), "state": "sending", "attempts": attempts}
+            parsed_attachments = _decode_attachments_json(job.pop("attachments", None))
+            if parsed_attachments:
+                job["attachments"] = parsed_attachments
+            return job
 
     def claim_grok_cli_reconcile(self, *, target=None):
         now = self.now()
@@ -2298,11 +2438,29 @@ class Router:
         return True
 
     def grok_sources(self, request_ids):
+        if not request_ids:
+            return {}
         placeholders = ",".join("?" for _ in request_ids)
         with closing(self.connect_ro()) as db:
             rows = db.execute(f"SELECT grok_id,source FROM route_requests WHERE grok_id IN ({placeholders})",
                               request_ids).fetchall()
         return {row["grok_id"]: row["source"] for row in rows}
+
+    def grok_attachments(self, request_ids):
+        if not request_ids or self.file_store is None:
+            return {}
+        placeholders = ",".join("?" for _ in request_ids)
+        with closing(self.connect_ro()) as db:
+            rows = db.execute(
+                f"SELECT grok_id,attachments FROM route_requests WHERE grok_id IN ({placeholders}) AND attachments IS NOT NULL",
+                request_ids,
+            ).fetchall()
+        result = {}
+        for row in rows:
+            metas = self._hydrate_attachments(row["attachments"])
+            if metas:
+                result[row["grok_id"]] = metas
+        return result
 
     def health(self):
         now = self.now()
